@@ -195,7 +195,27 @@ def _analyze(q: QuestionSpec, text: str, near_miss_distance: int) -> _Analysis:
         return _Analysis(spaced, compact, True, matched)
     closest, d = _closest_word(q, text)
     flags = ["near_miss"] if closest is not None and d <= near_miss_distance else []
+    if _other_language(q, text):
+        flags.append("other_language")
     return _Analysis(spaced, compact, False, closest, flags)
+
+
+def _has_hangul(s: str) -> bool:
+    return any("\uac00" <= c <= "\ud7a3" or "\u3131" <= c <= "\u318e" for c in s)
+
+
+def _has_latin(s: str) -> bool:
+    return any(c.isascii() and c.isalpha() for c in s)
+
+
+def _other_language(q: QuestionSpec, text: str) -> bool:
+    """A wrong answer written in another script than every accepted answer,
+    e.g. Korean "비동기적으로" for "asynchronously": maybe a correct translation,
+    so a human decides."""
+    if _has_hangul(text) and not any(_has_hangul(a) for a in q.answers):
+        return True
+    return _has_latin(text) and not _has_hangul(text) and q.answers != [] and all(
+        _has_hangul(a) and not _has_latin(a) for a in q.answers)
 
 
 def award_points(q: QuestionSpec, correct: bool | None, matched: str | None = None) -> float:

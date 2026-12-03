@@ -320,3 +320,12 @@ def test_grade_sheet_duplicate_question_from_one_reader():
                      answers=[AR("2", q="2"), AR("3", q="2")])
     g = grade_sheet(_spec(), [r])[1]
     assert "multiple_answers" in g.flags and g.status == "review"
+
+
+def test_answer_in_other_language_goes_to_review():
+    from autograde.grading import grade_text
+    from autograde.models import QuestionSpec
+    q = QuestionSpec(id="1", type="word", answers=["asynchronously", "async"])
+    g = grade_text(q, "비동기적으로")
+    assert "other_language" in g.flags and g.status == "review" and g.points == 0
+    assert "other_language" not in grade_text(q, "synchronously").flags

@@ -128,12 +128,14 @@ GradeStatus = Literal["correct", "wrong", "review"]
 #   multiple_answers more than one candidate final answer
 #   unparseable      number/choice answer could not be parsed
 #   missing          question not found on the sheet
+#   other_language   wrong answer written in another language than the key (maybe a translation)
 FLAGS = [
     "reader_disagree", "low_confidence", "blank", "near_miss", "hedged",
-    "crossed_out", "multiple_answers", "unparseable", "missing",
+    "crossed_out", "multiple_answers", "unparseable", "missing", "other_language",
 ]
 # flags that force status "review" even if the auto-grade looks certain
-REVIEW_FLAGS = {"reader_disagree", "low_confidence", "near_miss", "hedged", "multiple_answers", "unparseable"}
+REVIEW_FLAGS = {"reader_disagree", "low_confidence", "near_miss", "hedged", "multiple_answers",
+                "unparseable", "other_language"}
 
 
 class GradeResult(BaseModel):

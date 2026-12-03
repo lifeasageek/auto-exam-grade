@@ -275,3 +275,17 @@ def test_empty_inputs():
     assert match_students([], ROSTER) == []
     res = match_students([[S("2026-11111", "강민서")]], [])
     assert res[0].student_id is None and res[0].candidates == []
+
+
+def test_student_number_without_hyphen_matches_full_roster_id():
+    """Students may skip the hyphen in the middle of their student number."""
+    from autograde.matching import match_students
+    from autograde.models import RosterEntry, SheetReading
+
+    roster = [RosterEntry(student_id="2025-12345", name="가나다"),
+              RosterEntry(student_id="2025-12354", name="라마바")]
+    def sheet(sid, name):
+        return [SheetReading(reader="t", student_id_text=sid, name_text=name, answers=[])]
+    res = match_students([sheet("202512345", "가나다"), sheet("2025 12354", "라마바")], roster)
+    assert [m.student_id for m in res] == ["2025-12345", "2025-12354"]
+    assert all(m.method == "id_exact" for m in res)
