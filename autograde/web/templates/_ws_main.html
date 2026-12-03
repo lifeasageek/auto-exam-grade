@@ -136,9 +136,8 @@
         </form>
       </div>
       <div class="card-actions">
-        <button type="button" class="btn sm act-a" data-post="/api/answer/{{ a.id }}/accept" data-key="accept"{% if not v.open %} disabled title="Nothing to accept: this answer does not need a check"{% endif %}><kbd>A</kbd> Accept{% if v.accept_kind %} as {{ STATUS_LABEL[v.accept_kind]|lower }}{% endif %}</button>
-        <button type="button" class="btn sm act-c" data-post="/api/answer/{{ a.id }}/mark" data-body='{"status":"correct"}' data-key="correct"><kbd>C</kbd> <span aria-hidden="true">✓</span> Correct</button>
-        <button type="button" class="btn sm act-w" data-post="/api/answer/{{ a.id }}/mark" data-body='{"status":"wrong"}' data-key="wrong"><kbd>W</kbd> <span aria-hidden="true">✗</span> Wrong</button>
+        <button type="button" class="btn sm act-c{% if v.accept_kind == 'correct' %} suggested{% endif %}"{% if v.accept_kind == 'correct' %} title="Agrees with the auto-grade (Enter)" data-suggested{% endif %} data-post="/api/answer/{{ a.id }}/mark" data-body='{"status":"correct"}' data-key="correct"><kbd>C</kbd> <span aria-hidden="true">✓</span> Correct</button>
+        <button type="button" class="btn sm act-w{% if v.accept_kind == 'wrong' %} suggested{% endif %}"{% if v.accept_kind == 'wrong' %} title="Agrees with the auto-grade (Enter)" data-suggested{% endif %} data-post="/api/answer/{{ a.id }}/mark" data-body='{"status":"wrong"}' data-key="wrong"><kbd>W</kbd> <span aria-hidden="true">✗</span> Wrong</button>
         <button type="button" class="btn sm btn-quiet" data-post="/api/answer/{{ a.id }}/add-to-key" data-key="addkey"
           {% if not a.final_text %}disabled{% endif %}
           data-confirm="Add “{{ a.final_text }}” to the accepted answers for Q{{ a.question }} and regrade every sheet? Manual scores are kept."><kbd>+</kbd> Add to key</button>

@@ -97,7 +97,6 @@
         <td class="nowrap">
           <button type="button" class="iconbtn ib-ok" title="Mark correct" aria-label="Mark Q{{ a.question }} correct" data-post="/api/answer/{{ a.id }}/mark" data-body='{"status":"correct"}' data-reload>✓</button>
           <button type="button" class="iconbtn ib-bad" title="Mark wrong" aria-label="Mark Q{{ a.question }} wrong" data-post="/api/answer/{{ a.id }}/mark" data-body='{"status":"wrong"}' data-reload>✗</button>
-          {% if k == 'review' %}<button type="button" class="iconbtn" title="Accept the grade as shown" aria-label="Accept Q{{ a.question }} as shown" data-post="/api/answer/{{ a.id }}/accept" data-reload>A</button>{% endif %}
           {% if a.text_overridden or a.points_overridden %}<button type="button" class="iconbtn" title="Reset to auto-grade" aria-label="Reset Q{{ a.question }} to auto-grade" data-post="/api/answer/{{ a.id }}/reset" data-reload>↺</button>{% endif %}
         </td>
       </tr>

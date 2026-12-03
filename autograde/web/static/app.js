@@ -130,7 +130,7 @@
   function reviewKey(e) {
     // e.code, not e.key: shortcuts keep working while a Korean IME is active
     switch (e.code) {
-      case 'KeyA': case 'Enter': case 'NumpadEnter': return press('[data-key=accept]');
+      case 'Enter': case 'NumpadEnter': return press('[data-suggested]');
       case 'KeyC': return press('[data-key=correct]');
       case 'KeyW': return press('[data-key=wrong]');
       case 'Equal': case 'NumpadAdd': return press('[data-key=addkey]');
@@ -432,14 +432,14 @@
         default: break;
       }
       if (!card) {
-        if (['KeyA', 'KeyC', 'KeyW', 'KeyE', 'KeyP'].includes(e.code) && cards().length) {
+        if (['KeyC', 'KeyW', 'KeyE', 'KeyP'].includes(e.code) && cards().length) {
           focusCard(null);
           return key(e);
         }
         return false;
       }
       switch (e.code) {
-        case 'KeyA': case 'Enter': case 'NumpadEnter': return onCard ? press('[data-key=accept]', card) : false;
+        case 'Enter': case 'NumpadEnter': return onCard ? press('[data-suggested]', card) : false;
         case 'KeyC': return press('[data-key=correct]', card);
         case 'KeyW': return press('[data-key=wrong]', card);
         case 'Equal': case 'NumpadAdd': return press('[data-key=addkey]', card);

@@ -1560,7 +1560,13 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
             raise HTTPException(400, "status must be 'correct' or 'wrong'")
         with session() as s:
             a, sub, exam, spec, q = load_answer(s, aid)
-            _resolve(s, exam, a, a.max_points if status == "correct" else 0.0, f"marked {status}")
+            if status == points_kind(a) and not a.points_overridden:
+                # agrees with the auto-grade: mark it checked without pinning the score,
+                # so a later key change can still regrade it
+                if a.status == "review":
+                    _mark_accepted(s, exam.id, a, True, f"confirmed {status}")
+            else:
+                _resolve(s, exam, a, a.max_points if status == "correct" else 0.0, f"marked {status}")
             s.commit()
             return {"ok": True, "answer": answer_json(s, exam.id, a)}
 

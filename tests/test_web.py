@@ -193,6 +193,25 @@ def test_accept_marks_checked_without_changing_grade(env):
     assert _log(engine, entity_id=str(a.id), field="accepted")[-1].new == "false"
 
 
+def test_mark_agreeing_with_auto_grade_checks_without_pinning(env):
+    client, engine = env
+    a = _answers(engine, status="review")[0]
+    agree = "correct" if a.max_points > 0 and a.points >= a.max_points else "wrong"
+    disagree = "wrong" if agree == "correct" else "correct"
+    # the agreeing verdict is the highlighted one, and there is no separate Accept button
+    main = client.get(f"/exam/{EID}/ws?s={a.submission_id}", headers={"accept": "application/json"}).json()["main"]
+    assert "data-suggested" in main and "/accept" not in main
+    r = client.post(f"/api/answer/{a.id}/mark", json={"status": agree})
+    assert r.status_code == 200 and r.json()["answer"]["resolved"]
+    got = next(x for x in _answers(engine) if x.id == a.id)
+    assert (got.points, got.points_overridden) == (a.points, False)  # a key change can still regrade it
+    assert _log(engine, entity_id=str(a.id), field="accepted")[-1].new == "true"
+    # the other verdict pins a manual score
+    client.post(f"/api/answer/{a.id}/mark", json={"status": disagree})
+    got = next(x for x in _answers(engine) if x.id == a.id)
+    assert got.points_overridden and got.status == disagree
+
+
 def test_add_to_key_regrades_other_answers_keeping_overrides(env):
     client, engine = env
     q5 = _answers(engine, question="5")
@@ -316,7 +335,9 @@ def test_workspace_in_place_update_after_action(env):
     sub = next(x for x in _subs(engine) if x.id == a.submission_id)
     before = _ws(client, s=sub.id)
     assert f'id="card-{a.id}"' in before["main"] and 'data-open="1"' in before["main"]
-    client.post(f"/api/answer/{a.id}/mark", json={"status": "correct"})
+    # the verdict that disagrees with the auto-grade sets a manual score
+    disagree = "wrong" if a.max_points > 0 and a.points >= a.max_points else "correct"
+    client.post(f"/api/answer/{a.id}/mark", json={"status": disagree})
     after = _ws(client, s=sub.id)
     assert after["open"] == before["open"] - 1
     assert after["checks"] == before["checks"] - 1

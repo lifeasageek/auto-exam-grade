@@ -133,11 +133,9 @@
     </section>
 
     <div class="actions" role="group" aria-label="Decide">
-      <button type="button" class="act act-accept" data-post="/api/answer/{{ a.id }}/accept" data-next="after" data-key="accept">
-        <kbd>A</kbd><span>Accept{% if accept_kind %} as {{ STATUS_LABEL[accept_kind]|lower }}{% endif %}</span></button>
-      <button type="button" class="act act-correct" data-post="/api/answer/{{ a.id }}/mark" data-body='{"status":"correct"}' data-next="after" data-key="correct">
+      <button type="button" class="act act-correct{% if accept_kind == 'correct' %} suggested{% endif %}"{% if accept_kind == 'correct' %} title="Agrees with the auto-grade (Enter)" data-suggested{% endif %} data-post="/api/answer/{{ a.id }}/mark" data-body='{"status":"correct"}' data-next="after" data-key="correct">
         <kbd>C</kbd><span><span aria-hidden="true">✓</span> Correct</span></button>
-      <button type="button" class="act act-wrong" data-post="/api/answer/{{ a.id }}/mark" data-body='{"status":"wrong"}' data-next="after" data-key="wrong">
+      <button type="button" class="act act-wrong{% if accept_kind == 'wrong' %} suggested{% endif %}"{% if accept_kind == 'wrong' %} title="Agrees with the auto-grade (Enter)" data-suggested{% endif %} data-post="/api/answer/{{ a.id }}/mark" data-body='{"status":"wrong"}' data-next="after" data-key="wrong">
         <kbd>W</kbd><span><span aria-hidden="true">✗</span> Wrong</span></button>
     </div>
     <div class="actions-2">
@@ -156,7 +154,7 @@
 </div>
 
 <footer class="keymap" aria-label="Keyboard shortcuts">
-  <span><kbd>A</kbd>/<kbd>Enter</kbd> accept</span>
+  <span><kbd>Enter</kbd> agree with auto-grade</span>
   <span><kbd>C</kbd> correct</span>
   <span><kbd>W</kbd> wrong</span>
   <span><kbd>E</kbd> edit text</span>
