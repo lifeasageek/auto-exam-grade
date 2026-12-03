@@ -31,12 +31,16 @@ class QuestionSpec(BaseModel):
     tolerance: float = 0.0  # absolute tolerance for type == "number"
     case_sensitive: bool = False
     prompt: str | None = None  # optional question text, for the dashboard only
+    options: list[str] = Field(default_factory=list)  # choice options text, e.g. ["① ...", "② ..."]
+    paper: str | None = None  # source paper/section title, e.g. "Branch Privilege Injection (USENIX Security 2025)"
+    source_label: str | None = None  # label in the answer key, e.g. "Q1" within the paper
 
 
 class ExamSpec(BaseModel):
     id: str
     title: str
     kind: Literal["quiz", "exam"]
+    session: str | None = None  # e.g. "2026-11-17", the date section of a course answer key
     pages_per_student: int = 1
     questions: list[QuestionSpec]
     # a wrong word answer within this edit distance of an accepted answer is
@@ -45,7 +49,9 @@ class ExamSpec(BaseModel):
 
 
 class RosterEntry(BaseModel):
-    student_id: str  # canonical form, e.g. "2026-16180"
+    # canonical form, e.g. "2026-16180". May be partly masked with '#',
+    # e.g. "202####180": masked digits match anything, visible digits must agree.
+    student_id: str
     name: str  # Korean or English
 
 
