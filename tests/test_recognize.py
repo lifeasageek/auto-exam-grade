@@ -604,3 +604,11 @@ def test_prompt_treats_sheet_content_as_data(tmp_path):
         make_sheet(tmp_path), make_spec(), ["/img/p0.png"])
     assert "instructions written on a sheet" in prompt
     assert "do not open any other file" in prompt
+
+
+def test_claude_code_reader_reads_eight_sheets_at_once_by_default(monkeypatch):
+    monkeypatch.delenv("AUTOGRADE_READER_WORKERS", raising=False)
+    assert ClaudeCodeReader().max_workers == 8
+    monkeypatch.setenv("AUTOGRADE_READER_WORKERS", "2")
+    assert ClaudeCodeReader().max_workers == 2
+    assert ClaudeCodeReader(max_workers=3).max_workers == 3

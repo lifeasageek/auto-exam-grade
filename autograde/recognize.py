@@ -490,6 +490,14 @@ def find_claude_bin() -> str:
     return path
 
 
+def _default_workers() -> int:
+    """Sheets read at once by ClaudeCodeReader: AUTOGRADE_READER_WORKERS, default 8."""
+    try:
+        return max(1, int(os.environ.get("AUTOGRADE_READER_WORKERS", "8")))
+    except ValueError:
+        return 8
+
+
 class ClaudeCodeReader:
     """Reads one sheet per headless Claude Code run (`claude -p`), on the user's Claude
     subscription. The CLI gets only the Read tool, permission to read the image directory,
@@ -497,12 +505,12 @@ class ClaudeCodeReader:
     ANTHROPIC_API_KEY is removed from the child environment so it never bills the API."""
 
     def __init__(self, model: str | None = None, *, timeout: float = 300.0, retries: int = 1,
-                 max_workers: int = 4, max_image_px: int = DEFAULT_MAX_IMAGE_PX, binary: str | None = None):
+                 max_workers: int | None = None, max_image_px: int = DEFAULT_MAX_IMAGE_PX, binary: str | None = None):
         self.model = model or None
         self.name = f"claude-code:{model}" if model else "claude-code"
         self.timeout = timeout
         self.retries = retries
-        self.max_workers = max_workers
+        self.max_workers = max_workers or _default_workers()
         self.max_image_px = max_image_px
         self.binary = binary
         self.total_cost_usd = 0.0
@@ -673,7 +681,7 @@ def read_batch(reader: Reader, sheets: list[SheetImages], spec: ExamSpec, *,
     """Read many sheets; results in input order.
 
     ClaudeCodeReader: sheets run concurrently in a thread pool (max_workers, default the
-      reader's, 4). A sheet that still fails after its retry gets failed_reading() (blank,
+      reader's, 8; AUTOGRADE_READER_WORKERS). A sheet that still fails after its retry gets failed_reading() (blank,
       low confidence, warning) so one bad sheet does not stop the run.
     ClaudeReader: Message Batches API (50% cheaper, asynchronous: usually minutes, up to
       24 h); sheets whose batch request fails are retried once with a normal request.
