@@ -135,7 +135,7 @@ FLAGS = [
 ]
 # flags that force status "review" even if the auto-grade looks certain
 REVIEW_FLAGS = {"reader_disagree", "low_confidence", "near_miss", "hedged", "multiple_answers",
-                "unparseable", "other_language"}
+                "unparseable", "other_language", "missing"}
 
 
 class GradeResult(BaseModel):

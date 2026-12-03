@@ -14,8 +14,10 @@ from .models import (REVIEW_FLAGS, AnswerReading, ExamSpec, GradeResult,
 
 _WS = re.compile(r"\s+")
 # hyphen-minus, hyphen, non-breaking hyphen, figure dash, en/em dash, horizontal
-# bar, minus sign, slash, underscore, whitespace: all equivalent word separators
+# bar, minus sign, slash, underscore, whitespace: equivalent word separators
+# between words, but signs / fraction bars / ranges next to a digit
 _SEP = re.compile(r"[\s\-‐‑‒–—―−/_]+")
+_DASHES = str.maketrans({c: "-" for c in "‐‑‒–—―−"})
 
 
 def normalize_text(text: str, case_sensitive: bool = False) -> str:
@@ -27,9 +29,34 @@ def normalize_text(text: str, case_sensitive: bool = False) -> str:
 
 
 def word_forms(text: str, case_sensitive: bool = False) -> tuple[str, str]:
-    """(spaced, compact): separators unified to one space, and removed entirely."""
-    spaced = _SEP.sub(" ", normalize_text(text, case_sensitive)).strip()
-    return spaced, spaced.replace(" ", "")
+    """(spaced, compact): separators unified to one space, and removed entirely.
+
+    A separator run is only a word boundary when it is not next to a digit:
+    "control-flow" / "context/tool" -> "control flow", but "-1", "1/2", "1e-3",
+    "10-3" keep their sign or slash (dash variants unified to "-"). Plain spaces
+    are always boundaries ("4 kB" -> "4kb" compact), except that a space between
+    two digits is kept in the compact form, so "1 2" never equals "12"."""
+    t = normalize_text(text, case_sensitive)
+    spaced: list[str] = []
+    compact: list[str] = []
+    pos = 0
+    for m in _SEP.finditer(t):
+        word = t[pos:m.start()]
+        spaced.append(word)
+        compact.append(word)
+        pos = m.end()
+        prev = t[m.start() - 1] if m.start() > 0 else ""
+        nxt = t[m.end()] if m.end() < len(t) else ""
+        punct = _WS.sub("", m.group()).translate(_DASHES)
+        if punct and (prev.isdigit() or nxt.isdigit()):
+            spaced.append(punct)
+            compact.append(punct)
+        elif prev and nxt:  # an inner word boundary; leading/trailing ones are dropped
+            spaced.append(" ")
+            compact.append(" " if prev.isdigit() and nxt.isdigit() else "")
+    spaced.append(t[pos:])
+    compact.append(t[pos:])
+    return "".join(spaced), "".join(compact)
 
 
 # circled / dingbat digits -> plain numbers. Mapped before NFKC so that "①②"
@@ -166,11 +193,13 @@ def _analyze(q: QuestionSpec, text: str, near_miss_distance: int) -> _Analysis:
         return _Analysis(normalized, nums[0], False)
 
     if q.type == "number":
-        matched = _word_match(q, text)  # e.g. accepted "4 kB" vs written "4kB"
+        # Compared by value ("4kB" = "4 kB" = 4). The only text comparison is exact
+        # (after normalize_text): never separator-collapsed, which would turn
+        # "-5" into "5", "1/2" into "12", "1e-3" into "1e3".
         vals = parse_numbers(text)
-        if matched is not None:
-            key = vals[0] if len(vals) == 1 else word_forms(text, q.case_sensitive)[1]
-            return _Analysis(_fmt_num(vals[0]) if len(vals) == 1 else norm, key, True, matched)
+        exact = next((a for a in q.answers if normalize_text(a, q.case_sensitive) == norm), None)
+        if len(vals) != 1 and exact is not None:  # e.g. key "10-3" written "10-3"
+            return _Analysis(norm, norm, True, exact)
         if not vals:
             return _Analysis(norm, norm, None, flags=["unparseable"])
         if len(vals) > 1:
@@ -186,6 +215,8 @@ def _analyze(q: QuestionSpec, text: str, near_miss_distance: int) -> _Analysis:
                 return _Analysis(_fmt_num(v), v, True, a)
             if abs(v - a_vals[0]) < best_diff:
                 best, best_diff = a, abs(v - a_vals[0])
+        if exact is not None:  # one number, but the key is not a single number
+            return _Analysis(_fmt_num(v), v, True, exact)
         return _Analysis(_fmt_num(v), v, False, best)
 
     # word
@@ -195,6 +226,12 @@ def _analyze(q: QuestionSpec, text: str, near_miss_distance: int) -> _Analysis:
         return _Analysis(spaced, compact, True, matched)
     closest, d = _closest_word(q, text)
     flags = ["near_miss"] if closest is not None and d <= near_miss_distance else []
+    if q.case_sensitive and not flags:
+        # differs only in case from a case-sensitive key ("spd" for "SPD"): the
+        # distance check above skips such short keys, so flag it explicitly
+        ci = _word_match(q.model_copy(update={"case_sensitive": False}), text)
+        if ci is not None:
+            closest, flags = ci, ["near_miss"]
     if _other_language(q, text):
         flags.append("other_language")
     return _Analysis(spaced, compact, False, closest, flags)
@@ -224,8 +261,13 @@ def award_points(q: QuestionSpec, correct: bool | None, matched: str | None = No
     return q.points if correct else 0.0
 
 
+# "missing" (no reader found the question) is not in models.REVIEW_FLAGS but must
+# not be silently marked wrong: the reader may have skipped a real answer
+_EXTRA_REVIEW_FLAGS = {"missing"}
+
+
 def _status(flags: list[str], correct: bool | None) -> str:
-    if any(f in REVIEW_FLAGS for f in flags) or correct is None:
+    if any(f in REVIEW_FLAGS or f in _EXTRA_REVIEW_FLAGS for f in flags) or correct is None:
         return "review"
     return "correct" if correct else "wrong"
 
@@ -257,7 +299,8 @@ def grade_question(q: QuestionSpec, readings: list[AnswerReading | None],
     present = [r for r in readings if r is not None]
     if not present:
         return GradeResult(question=q.id, final_text="", normalized="", auto_correct=False,
-                           points=0.0, max_points=q.points, status="wrong", flags=["missing"])
+                           points=0.0, max_points=q.points, status=_status(["missing"], False),
+                           flags=["missing"])
 
     def text_of(r: AnswerReading) -> str:
         return "" if r.blank else r.text
@@ -284,9 +327,10 @@ def grade_question(q: QuestionSpec, readings: list[AnswerReading | None],
 
 
 def _label(s: str) -> str:
-    """Lenient question-label normalization: "Q1." / "q 1" / "1)" -> "1"."""
+    """Lenient question-label normalization: "Question 1" / "Q1." / "#1" / "1)" / "1번" -> "1"."""
     t = normalize_text(s).replace(" ", "")
-    t = re.sub(r"^(q|question|문제|문항)", "", t)
+    # longest alternatives first: "q" before "question" would leave "uestion1"
+    t = re.sub(r"^(question|문제|문항|문|q|#)", "", t)
     return re.sub(r"[.)\]:번]+$", "", t)
 
 

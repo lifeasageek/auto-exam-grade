@@ -225,7 +225,7 @@ def test_question_choice_readers_agree_on_form():
 
 def test_question_missing():
     g = grade_question(W("x"), [None, None])
-    assert g.flags == ["missing"] and g.status == "wrong" and g.points == 0
+    assert g.flags == ["missing"] and g.status == "review" and g.points == 0
     assert grade_question(W("x"), []).flags == ["missing"]
 
 
@@ -329,3 +329,73 @@ def test_answer_in_other_language_goes_to_review():
     g = grade_text(q, "비동기적으로")
     assert "other_language" in g.flags and g.status == "review" and g.points == 0
     assert "other_language" not in grade_text(q, "synchronously").flags
+
+
+# ---------------------------------------------------------------- regressions: signs, slashes, hyphens
+
+@pytest.mark.parametrize("answer,text", [
+    ("-5", "5"), ("5", "-5"), ("1/2", "12"), ("1e-3", "1e3"), ("2/3", "23"), ("10-3", "103"),
+])
+def test_number_sign_slash_hyphen_not_collapsed(answer, text):
+    g = grade_text(N(answer), text)
+    assert g.auto_correct is not True and g.status != "correct", (answer, text)
+
+
+@pytest.mark.parametrize("answer,text", [
+    ("-5", "−5"), ("1/2", "1 / 2"), ("1/2", "0.5"), ("1e-3", "0.001"), ("4 kB", "4kB"),
+])
+def test_number_equal_values_still_correct(answer, text):
+    assert grade_text(N(answer), text).auto_correct is True, (answer, text)
+
+
+@pytest.mark.parametrize("answer,text", [
+    ("-1", "1"), ("1", "-1"), ("1/2", "12"), ("1e-3", "1e3"), ("10-3", "103"), ("12", "1 2"),
+    ("SHA-256", "SHA256"),
+])
+def test_word_digit_tokens_keep_signs_and_slashes(answer, text):
+    g = grade_text(W(answer), text)
+    assert g.auto_correct is not True and g.status != "correct", (answer, text)
+
+
+@pytest.mark.parametrize("answer,text", [
+    ("control-flow", "control flow"), ("intra-kernel", "intrakernel"),
+    ("context/tool", "context tool"), ("4 kB", "4kb"), ("-1", "−1"), ("1/2", "1 / 2"),
+    ("10-3", "10-3"), ("x86-64", "x86-64"),
+])
+def test_word_separators_between_letters_still_collapse(answer, text):
+    assert grade_text(W(answer), text).auto_correct, (answer, text)
+
+
+def test_number_exact_text_match_with_several_numbers():
+    g = grade_text(N("10-3"), "10-3")
+    assert g.auto_correct is True and g.status == "correct"
+
+
+def test_word_forms_keep_digit_signs():
+    assert word_forms("-1") == ("-1", "-1")
+    assert word_forms("1e-3") == ("1e-3", "1e-3")
+    assert word_forms("1 / 2") == ("1/2", "1/2")
+    assert word_forms("4 kB") == ("4 kb", "4kb")
+    assert word_forms("1 2")[1] != "12"
+
+
+# ---------------------------------------------------------------- regressions: missing, labels, case
+
+def test_missing_question_goes_to_review():
+    g = grade_question(W("x"), [None])
+    assert "missing" in g.flags and g.status == "review" and g.points == 0
+
+
+@pytest.mark.parametrize("label", ["Question 1", "Q1.", "#1", "1)", "문제 1", "1번", "q 1", "QUESTION 1"])
+def test_grade_sheet_label_forms(label):
+    r = SheetReading(reader="a", student_id_text="", name_text="",
+                     answers=[AR("control flow", q=label)])
+    g = grade_sheet(_spec(), [r])[0]
+    assert g.status == "correct" and "missing" not in g.flags, label
+
+
+def test_case_sensitive_case_only_difference_is_near_miss():
+    g = grade_text(W("SPD", case_sensitive=True), "spd")
+    assert g.auto_correct is False and g.points == 0
+    assert "near_miss" in g.flags and g.status == "review" and g.matched_answer == "SPD"
+    assert "near_miss" not in grade_text(W("SPD", case_sensitive=True), "xyz").flags
