@@ -3,9 +3,12 @@
 Readers turn one student's page images into a SheetReading: what is written,
 transcribed literally. Grading happens later, elsewhere, against the key.
 
-  ClaudeReader   reads the pages with a Claude vision model (structured JSON output)
-  ImportReader   returns readings from a JSON file (ground truth, manual entry, cached runs)
-  read_batch()   reads many sheets; uses the Message Batches API for ClaudeReader
+  ClaudeCodeReader  (default) reads the pages through the headless Claude Code CLI
+                    (`claude -p`), i.e. on the user's Claude subscription, no API key
+  ClaudeReader      optional: reads the pages through the Anthropic API (needs a key)
+  ImportReader      returns readings from a JSON file (ground truth, manual entry, cached runs)
+  read_batch()      reads many sheets: thread pool for ClaudeCodeReader, Message Batches
+                    API for ClaudeReader, plain loop otherwise
 """
 from __future__ import annotations
 
@@ -13,9 +16,15 @@ import base64
 import io
 import json
 import logging
+import os
 import random
 import re
+import shutil
+import subprocess
+import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Iterable, Protocol
 
@@ -25,7 +34,8 @@ from .models import AnswerReading, ExamSpec, SheetImages, SheetReading
 
 log = logging.getLogger(__name__)
 
-DEFAULT_MODEL = "claude-sonnet-5-5"
+DEFAULT_READER = "claude-code"
+DEFAULT_MODEL = "claude-sonnet-5-5"  # API reader default
 DEFAULT_MAX_IMAGE_PX = 2000
 # models that accept the server-side refusal fallback (`fallbacks: "default"`)
 _FALLBACK_MODELS = {"claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-5", "claude-fable-5-1", "claude-fable-5-2"}
@@ -53,8 +63,8 @@ changes a student's grade. Report exactly what the student wrote.
 
 ## The sheets
 Students write on blank paper with no printed template. Each image is one page, already rotated to be \
-upright, though the rotation may be imperfect. A sheet may have several pages; the user message labels \
-them "Page 0", "Page 1", and so on.
+upright, though the rotation may be imperfect. A sheet may have several pages, labelled \
+"Page 0", "Page 1", and so on.
 - Near the top of the first page the student writes a student ID, usually like 2026-16180 (four digits, \
 a dash, five digits), and a name, usually Korean (e.g. 김민준), sometimes English. Either may be missing, \
 partly illegible, or written in an unusual place.
@@ -438,6 +448,124 @@ class ClaudeReader:
         return self.parse_response(message, sheet, spec)
 
 
+# ------------------------------------------------------------------ Claude Code CLI reader
+
+def find_claude_bin() -> str:
+    """$AUTOGRADE_CLAUDE_BIN, else `claude` on PATH."""
+    path = os.environ.get("AUTOGRADE_CLAUDE_BIN") or shutil.which("claude")
+    if not path:
+        raise RecognitionError("Claude Code CLI not found: install `claude` or set AUTOGRADE_CLAUDE_BIN")
+    return path
+
+
+class ClaudeCodeReader:
+    """Reads one sheet per headless Claude Code run (`claude -p`), on the user's Claude
+    subscription. The CLI gets only the Read tool, permission to read the image directory,
+    the transcription rules, the question ids/types, and RESPONSE_SCHEMA via --json-schema.
+    ANTHROPIC_API_KEY is removed from the child environment so it never bills the API."""
+
+    def __init__(self, model: str | None = None, *, timeout: float = 300.0, retries: int = 1,
+                 max_workers: int = 4, max_image_px: int = DEFAULT_MAX_IMAGE_PX, binary: str | None = None):
+        self.model = model or None
+        self.name = f"claude-code:{model}" if model else "claude-code"
+        self.timeout = timeout
+        self.retries = retries
+        self.max_workers = max_workers
+        self.max_image_px = max_image_px
+        self.binary = binary
+        self.total_cost_usd = 0.0
+        self._lock = threading.Lock()
+
+    def build_prompt(self, sheet: SheetImages, spec: ExamSpec, paths: list[str]) -> str:
+        lines = [SYSTEM_PROMPT, "## This sheet",
+                 "Use the Read tool to open every page image of this sheet, in order:"]
+        lines += [f"- Page {i}: {p}" for i, p in enumerate(paths)]
+        lines += ["", _user_text(sheet, spec).replace("shown above", "listed above")]
+        return "\n".join(lines)
+
+    def build_command(self, prompt: str, image_dirs: list[str]) -> list[str]:
+        cmd = [self.binary or find_claude_bin(), "-p", prompt,
+               "--tools", "Read", "--allowedTools", "Read",
+               "--output-format", "json",
+               "--json-schema", json.dumps(RESPONSE_SCHEMA, separators=(",", ":")),
+               "--no-session-persistence", "--strict-mcp-config", "--disable-slash-commands"]
+        for d in image_dirs:
+            cmd += ["--add-dir", d]
+        if self.model:
+            cmd += ["--model", self.model]
+        return cmd
+
+    def _page_paths(self, sheet: SheetImages, tmp: Path) -> list[str]:
+        """Absolute page paths; pages larger than max_image_px get a downscaled copy in tmp."""
+        out = []
+        for i, page in enumerate(sheet.pages):
+            src = Path(page.path).resolve()
+            with Image.open(src) as im:
+                big = max(im.size) > self.max_image_px
+            if big:
+                dst = tmp / f"sheet{sheet.sheet_index:04d}-page{i}.png"
+                dst.write_bytes(base64.standard_b64decode(encode_image(src, self.max_image_px)))
+                src = dst
+            out.append(str(src))
+        return out
+
+    def _run_once(self, cmd: list[str], cwd: str) -> dict[str, Any]:
+        env = {k: v for k, v in os.environ.items() if k not in ("ANTHROPIC_API_KEY",)}
+        try:
+            proc = subprocess.run(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, timeout=self.timeout)
+        except subprocess.TimeoutExpired:
+            raise RecognitionError(f"claude CLI timed out after {self.timeout:.0f}s") from None
+        try:
+            out = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            raise RecognitionError(f"claude CLI exit {proc.returncode}, non-JSON output: "
+                                   f"{(proc.stdout or proc.stderr)[-300:]!r}") from None
+        cost = out.get("total_cost_usd")
+        if isinstance(cost, (int, float)):
+            with self._lock:
+                self.total_cost_usd += cost
+        if out.get("is_error") or proc.returncode != 0:
+            raise RecognitionError(f"claude CLI error (exit {proc.returncode}): {str(out.get('result'))[:300]!r}")
+        so = out.get("structured_output")
+        if isinstance(so, str):
+            try:
+                so = json.loads(so)
+            except json.JSONDecodeError:
+                so = None
+        if not isinstance(so, dict):
+            raise RecognitionError(f"claude CLI returned no structured_output: {str(out.get('result'))[:300]!r}")
+        out["structured_output"] = so
+        return out
+
+    def read(self, sheet: SheetImages, spec: ExamSpec) -> SheetReading:
+        with tempfile.TemporaryDirectory(prefix="autograde-cc-") as tmp:
+            paths = self._page_paths(sheet, Path(tmp))
+            dirs = sorted({str(Path(p).parent) for p in paths})
+            cmd = self.build_command(self.build_prompt(sheet, spec, paths), dirs)
+            for attempt in range(self.retries + 1):
+                try:
+                    out = self._run_once(cmd, cwd=tmp)  # neutral cwd: no project CLAUDE.md
+                    break
+                except RecognitionError as e:
+                    if attempt >= self.retries:
+                        raise RecognitionError(f"sheet {sheet.sheet_index}: {e}") from None
+                    log.warning("sheet %s: %s; retrying", sheet.sheet_index, e)
+        log.info("sheet %s read by %s, cost $%.4f", sheet.sheet_index, self.name,
+                 out.get("total_cost_usd") or 0.0)
+        return to_sheet_reading(out["structured_output"], sheet, spec, self.name)
+
+
+def failed_reading(sheet: SheetImages, spec: ExamSpec, reader: str, error: Exception) -> SheetReading:
+    """Placeholder for a sheet that could not be read: everything blank and low confidence,
+    so it lands in human review instead of stopping a whole run."""
+    return SheetReading(
+        reader=reader, student_id_text="", name_text="", header_confidence="low",
+        answers=[AnswerReading(question=q.id, text="", blank=True, confidence="low") for q in spec.questions],
+        warnings=[f"read failed: {error}"],
+    )
+
+
 # ------------------------------------------------------------------ import reader
 
 class ImportReader:
@@ -475,24 +603,48 @@ def save_readings(path: str | Path, readings: Iterable[tuple[int, SheetReading]]
 
 # ------------------------------------------------------------------ factory and batch
 
-def build_reader(spec_str: str) -> Reader:
-    """'claude:claude-sonnet-5-5' | 'claude' | 'import:path/to/readings.json' -> Reader"""
-    kind, _, arg = spec_str.partition(":")
-    kind = kind.strip().lower()
-    if kind == "claude":
-        return ClaudeReader(model=arg.strip() or DEFAULT_MODEL)
+def build_reader(spec_str: str = DEFAULT_READER) -> Reader:
+    """Reader from a spec string:
+
+    'claude-code' | 'claude-code:<model>'   headless Claude Code CLI (default; model e.g. sonnet, opus)
+    'api' | 'api:<model>'                   Anthropic API, needs an API key (model default claude-sonnet-5-5)
+    'import:<path/to/readings.json>'        readings from a file
+    """
+    kind, _, arg = spec_str.strip().partition(":")
+    kind, arg = kind.strip().lower(), arg.strip()
+    if kind == "claude-code":
+        return ClaudeCodeReader(model=arg or None)
+    if kind == "api":
+        return ClaudeReader(model=arg or DEFAULT_MODEL)
     if kind == "import":
         if not arg:
             raise ValueError("import reader needs a path: 'import:/path/to/readings.json'")
         return ImportReader(arg)
-    raise ValueError(f"unknown reader {spec_str!r}; expected 'claude[:model]' or 'import:path'")
+    raise ValueError(f"unknown reader {spec_str!r}; expected 'claude-code[:model]', 'api[:model]' or 'import:path'")
 
 
 def read_batch(reader: Reader, sheets: list[SheetImages], spec: ExamSpec, *,
-               poll_interval: float = 30.0, timeout: float | None = None) -> list[SheetReading]:
-    """Read many sheets, in input order. A ClaudeReader goes through the Message Batches API
-    (50% cheaper, asynchronous: usually minutes, up to 24 h); sheets whose batch request
-    fails are retried once with a normal request. Other readers just loop."""
+               max_workers: int | None = None, poll_interval: float = 30.0,
+               timeout: float | None = None) -> list[SheetReading]:
+    """Read many sheets; results in input order.
+
+    ClaudeCodeReader: sheets run concurrently in a thread pool (max_workers, default the
+      reader's, 4). A sheet that still fails after its retry gets failed_reading() (blank,
+      low confidence, warning) so one bad sheet does not stop the run.
+    ClaudeReader: Message Batches API (50% cheaper, asynchronous: usually minutes, up to
+      24 h); sheets whose batch request fails are retried once with a normal request.
+    Anything else: plain loop."""
+    if isinstance(reader, ClaudeCodeReader) and sheets:
+        def one(sheet: SheetImages) -> SheetReading:
+            try:
+                return reader.read(sheet, spec)
+            except RecognitionError as e:
+                log.error("%s", e)
+                return failed_reading(sheet, spec, reader.name, e)
+        with ThreadPoolExecutor(max_workers=max_workers or reader.max_workers) as pool:
+            out = list(pool.map(one, sheets))
+        log.info("%s: %d sheets, total cost $%.4f", reader.name, len(sheets), reader.total_cost_usd)
+        return out
     if not isinstance(reader, ClaudeReader) or not sheets:
         return [reader.read(s, spec) for s in sheets]
 
