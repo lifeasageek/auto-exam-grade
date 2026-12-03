@@ -5,3 +5,5 @@ __pycache__/
 # student data and run outputs: never commit
 data/
 *.db
+# course data (student lists, answer keys): never commit
+2026-*/
