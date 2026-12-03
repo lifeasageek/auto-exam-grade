@@ -5,6 +5,12 @@ score(sheet, student) = ID_WEIGHT * id_score + NAME_WEIGHT * name_score
 used, scaled by MISSING_SIDE_FACTOR. The assignment is one-to-one, maximizing
 the total score (Hungarian algorithm); pairs below MATCH_THRESHOLD are never
 assigned.
+
+An exact ID match (the written ID matches exactly one roster ID digit for digit,
+and the written name does not point to a different student) is binding: such
+pairs are fixed before the optimizer runs on the remaining sheets, so it never
+trades one away to raise the total. A sheet that does not end up with its own top
+candidate is flagged "not_best_match".
 """
 from __future__ import annotations
 
@@ -218,10 +224,37 @@ def match_students(sheet_readings: list[list[SheetReading]],
     n, m = len(sheet_readings), len(roster)
     pairs = [[_pair(sheet_readings[i], roster[j]) for j in range(m)] for i in range(n)]
     score = [[pairs[i][j][0] for j in range(m)] for i in range(n)]
+    id_tops = [_unique_top([pairs[i][k][1] for k in range(m)], ID_UNIQUE) for i in range(n)]
+    name_tops = [_unique_top([pairs[i][k][2] for k in range(m)], NAME_UNIQUE) for i in range(n)]
+
+    # exact_id[i] = the one student whose full ID sheet i wrote exactly, if any
+    exact_id: list[int | None] = []
+    for i in range(n):
+        j = id_tops[i]
+        exact_id.append(j if j is not None and pairs[i][j][1] >= 1.0 else None)
+    exact_fans: dict[int, list[int]] = {}
+    for i, j in enumerate(exact_id):
+        if j is not None:
+            exact_fans.setdefault(j, []).append(i)
+
     # pairs below threshold contribute nothing, so the optimizer never trades a
     # good match away to collect several weak ones
     weights = [[s if s >= MATCH_THRESHOLD else 0.0 for s in row] for row in score]
-    assign = hungarian_max(weights)
+    # an exact ID whose name does not point elsewhere is assigned first (to the
+    # best-scoring such sheet when several claim the same student); the optimizer
+    # only distributes the remaining sheets and students
+    assign: list[int | None] = [None] * n
+    for j, fans in exact_fans.items():
+        bindable = [i for i in fans if name_tops[i] in (None, j)]
+        if bindable:
+            assign[max(bindable, key=lambda i: (score[i][j], -i))] = j
+    rest_rows = [i for i in range(n) if assign[i] is None]
+    taken = set(a for a in assign if a is not None)
+    rest_cols = [j for j in range(m) if j not in taken]
+    sub = hungarian_max([[weights[i][j] for j in rest_cols] for i in rest_rows])
+    for i, k in zip(rest_rows, sub):
+        if k is not None:
+            assign[i] = rest_cols[k]
 
     # sheets that strongly prefer the same student
     top_of = [max(range(m), key=lambda j: score[i][j]) if m else None for i in range(n)]
@@ -236,28 +269,32 @@ def match_students(sheet_readings: list[list[SheetReading]],
         candidates = [(roster[j].student_id, round(score[i][j], 4)) for j in ranked[:3]]
         j = assign[i]
         flags: list[str] = []
-        contested = top_of[i] is not None and len(strong_fans.get(top_of[i], [])) > 1
+        contested = ((top_of[i] is not None and len(strong_fans.get(top_of[i], [])) > 1)
+                     or (exact_id[i] is not None and len(exact_fans[exact_id[i]]) > 1))
+        best = score[i][ranked[0]] if ranked else 0.0
         if j is None or score[i][j] < MATCH_THRESHOLD:
-            best = score[i][ranked[0]] if ranked else 0.0
             if ranked and best > 0:
                 flags.append("low_score")
             if contested:
                 flags.append("duplicate")
+            # the sheet's top candidate went to another sheet
+            if ranked and best >= MATCH_THRESHOLD:
+                flags.append("not_best_match")
             results.append(MatchResult(sheet_index=i, student_id=None, score=round(best, 4),
                                        method="unmatched", candidates=candidates, flags=flags))
             continue
 
         s, ids, names = pairs[i][j]
-        id_col = [pairs[i][k][1] for k in range(m)]
-        name_col = [pairs[i][k][2] for k in range(m)]
-        id_top = _unique_top(id_col, ID_UNIQUE)
-        name_top = _unique_top(name_col, NAME_UNIQUE)
+        id_top, name_top = id_tops[i], name_tops[i]
         if id_top is not None and name_top is not None and id_top != name_top:
             flags.append("id_name_conflict")
         if s < LOW_SCORE:
             flags.append("low_score")
-        if contested or len(strong_fans.get(j, [])) > 1:
+        if contested or len(strong_fans.get(j, [])) > 1 or len(exact_fans.get(j, [])) > 1:
             flags.append("duplicate")
+        # assigned student is not the sheet's own top candidate (ties count as top)
+        if s < best - 1e-9:
+            flags.append("not_best_match")
 
         if ids >= 1.0 and id_top == j:
             method = "id_exact"

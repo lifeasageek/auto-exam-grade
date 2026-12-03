@@ -289,3 +289,52 @@ def test_student_number_without_hyphen_matches_full_roster_id():
     res = match_students([sheet("202512345", "가나다"), sheet("2025 12354", "라마바")], roster)
     assert [m.student_id for m in res] == ["2025-12345", "2025-12354"]
     assert all(m.method == "id_exact" for m in res)
+
+
+# ---------------------------------------------------------------- exact ids are near-binding
+
+CLOSE_ROSTER = [R("2026-11111", "김민준"), R("2026-11112", "김민주")]
+
+
+def test_exact_id_and_name_not_traded_away_for_total_score():
+    # sheet 0 matches student 0 exactly; giving it to student 1 would raise the
+    # total score by letting sheet 1 (one wrong digit, no name) take student 0
+    sheets = [[S("2026-11111", "김민준")], [S("2026-11171", "")]]
+    res = by_sheet(match_students(sheets, CLOSE_ROSTER))
+    assert res[0].student_id == "2026-11111"
+    assert res[0].method == "id_exact" and res[0].score == 1.0
+    assert res[0].flags == []
+    # sheet 1's top candidate went to sheet 0: it must not pass silently
+    assert res[1].student_id != "2026-11111"
+    assert res[1].flags and "not_best_match" in res[1].flags
+
+
+def test_two_sheets_same_exact_id_flagged_duplicate():
+    sheets = [[S("2026-11111", "김민준")], [S("2026-11111", "")]]
+    res = by_sheet(match_students(sheets, CLOSE_ROSTER))
+    assert res[0].student_id == "2026-11111"
+    assert "duplicate" in res[0].flags
+    assert "duplicate" in res[1].flags
+    assert res[1].student_id != "2026-11111"
+
+
+def test_top_candidate_taken_by_exact_match_elsewhere_is_flagged():
+    # sheet 1's id is one digit off both students and its name points to student 0,
+    # who belongs to sheet 0 by exact id; sheet 1 lands on student 1 with a
+    # decent score, so only not_best_match tells the reviewer
+    sheets = [[S("2026-11111", "김민준")], [S("2026-11113", "김민준")]]
+    res = by_sheet(match_students(sheets, CLOSE_ROSTER))
+    assert res[0].student_id == "2026-11111"
+    assert res[1].candidates[0][0] == "2026-11111"
+    assert res[1].student_id == "2026-11112"
+    assert "not_best_match" in res[1].flags
+
+
+def test_exact_id_with_conflicting_name_is_not_binding():
+    # the id is exact for student 1 but the name clearly says student 0, who has
+    # no other claimant: the name side may still win (flagged as a conflict)
+    roster = [R("2026-12345", "문채원"), R("2026-12346", "백승현")]
+    res = match_students([[S("2026-12346", "문채원")], [S("2026-12346", "백승현")]], roster)
+    assert res[1].student_id == "2026-12346" and res[1].method == "id_exact"
+    assert res[0].student_id == "2026-12345"
+    assert "id_name_conflict" in res[0].flags
