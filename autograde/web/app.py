@@ -57,9 +57,10 @@ FLAG_LABEL = {
     "unmatched": "no matching student",
     "low_score": "unclear match to student",
     "id_name_conflict": "ID and name disagree",
+    "not_best_match": "sheet not given its best-matching student",
     "duplicate": "two sheets for one student",
 }
-MATCH_FLAGS = ("low_score", "id_name_conflict", "duplicate")
+MATCH_FLAGS = ("low_score", "id_name_conflict", "duplicate", "not_best_match")
 
 
 # ------------------------------------------------------------------ helpers
