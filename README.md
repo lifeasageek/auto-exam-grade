@@ -68,6 +68,14 @@ uv run autograde serve                    # http://127.0.0.1:8000
 - `student-list.md` changed: the roster of every exam is updated and sheets not assigned
   by hand are matched again (logged in the change history).
 
+While the dashboard is running, prefer `scripts/assign-sync.sh` to `assign` + `sync`: it
+sets the dates and grades them as one dashboard job (with its progress bar), waits for a
+job already running, and queues behind another run of itself instead of racing it:
+
+```sh
+scripts/assign-sync.sh 2026-software-security SCAN0005.PDF=2026-10-20 SCAN0002.PDF=2026-12-03
+```
+
 Every sync action is logged in the change history. Exams made before sync are adopted:
 their current key is kept, and an identical PDF is recorded without re-reading.
 
