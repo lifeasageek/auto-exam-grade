@@ -26,7 +26,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Iterable, Protocol
+from typing import Any, Callable, Iterable, Protocol
 
 from PIL import Image
 
@@ -668,7 +668,8 @@ def build_reader(spec_str: str = DEFAULT_READER) -> Reader:
 
 def read_batch(reader: Reader, sheets: list[SheetImages], spec: ExamSpec, *,
                max_workers: int | None = None, poll_interval: float = 30.0,
-               timeout: float | None = None) -> list[SheetReading]:
+               timeout: float | None = None,
+               on_done: Callable[[SheetImages], None] | None = None) -> list[SheetReading]:
     """Read many sheets; results in input order.
 
     ClaudeCodeReader: sheets run concurrently in a thread pool (max_workers, default the
@@ -676,20 +677,41 @@ def read_batch(reader: Reader, sheets: list[SheetImages], spec: ExamSpec, *,
       low confidence, warning) so one bad sheet does not stop the run.
     ClaudeReader: Message Batches API (50% cheaper, asynchronous: usually minutes, up to
       24 h); sheets whose batch request fails are retried once with a normal request.
-    Anything else: plain loop."""
+    Anything else: plain loop.
+
+    on_done(sheet), if given, is called once per sheet as soon as its reading is final
+    (for progress reporting). Calls are serialized under a lock, so the callback need
+    not be thread-safe; an exception in it is logged and ignored."""
+    lock = threading.Lock()
+
+    def done(sheet: SheetImages) -> None:
+        if on_done is None:
+            return
+        with lock:
+            try:
+                on_done(sheet)
+            except Exception:
+                log.exception("read_batch on_done callback failed")
+
     if isinstance(reader, ClaudeCodeReader) and sheets:
         def one(sheet: SheetImages) -> SheetReading:
             try:
-                return reader.read(sheet, spec)
+                out = reader.read(sheet, spec)
             except RecognitionError as e:
                 log.error("%s", e)
-                return failed_reading(sheet, spec, reader.name, e)
+                out = failed_reading(sheet, spec, reader.name, e)
+            done(sheet)
+            return out
         with ThreadPoolExecutor(max_workers=max_workers or reader.max_workers) as pool:
             out = list(pool.map(one, sheets))
         log.info("%s: %d sheets, total cost $%.4f", reader.name, len(sheets), reader.total_cost_usd)
         return out
     if not isinstance(reader, ClaudeReader) or not sheets:
-        return [reader.read(s, spec) for s in sheets]
+        plain: list[SheetReading] = []
+        for s in sheets:
+            plain.append(reader.read(s, spec))
+            done(s)
+        return plain
 
     client = reader.client
     by_id = {f"sheet-{s.sheet_index}": s for s in sheets}
@@ -714,9 +736,16 @@ def read_batch(reader: Reader, sheets: list[SheetImages], spec: ExamSpec, *,
         if item.result.type == "succeeded":
             try:
                 got[item.custom_id] = reader.parse_response(item.result.message, sheet, spec)
+                done(sheet)
             except RecognitionError as e:
                 log.warning("%s; retrying without batch", e)
         else:
             log.warning("batch %s: %s %s; retrying without batch", batch.id, item.custom_id, item.result.type)
 
-    return [got[cid] if cid in got else reader.read(s, spec) for cid, s in by_id.items()]
+    out: list[SheetReading] = []
+    for cid, s in by_id.items():
+        if cid not in got:
+            got[cid] = reader.read(s, spec)
+            done(s)
+        out.append(got[cid])
+    return out

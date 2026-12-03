@@ -8,6 +8,10 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
+import threading
+import time
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -416,3 +420,238 @@ def test_typo_diff_marks_letters():
     html = str(typo_diff("priviledge", "privilege"))
     assert "<mark>d</mark>" in html and "privilege" in html.replace("<mark>", "").replace("</mark>", "")
     assert "gap" in str(typo_diff("privlege", "privilege"))  # missing letter shown
+
+
+# ------------------------------------------------------------------ regrade all
+
+def _set_key(engine, qid, answers):
+    """Change the stored answer key without regrading (as if edited elsewhere)."""
+    with _session(engine) as s:
+        exam = s.get(dbm.Exam, EID)
+        spec = exam.spec
+        next(q for q in spec.questions if q.id == qid).answers = answers
+        exam.spec_json = spec.model_dump_json()
+        s.add(exam)
+        s.commit()
+
+
+def test_regrade_all_applies_key_and_keeps_manual_points(env):
+    client, engine = env
+    canary = [a for a in _answers(engine, question="5") if a.final_text == "canary"]
+    assert len(canary) >= 3 and all(a.status == "wrong" for a in canary)
+    pinned = canary[0]
+    client.post(f"/api/answer/{pinned.id}/points", json={"points": 0.25})
+
+    # nothing changed yet: regrading is a no-op
+    r = client.post(f"/api/exam/{EID}/regrade")
+    assert r.status_code == 200
+    assert r.json() == {"ok": True, "regraded": len(_answers(engine)), "changed": 0}
+
+    _set_key(engine, "5", ["stack cookie", "canary"])
+    r = client.post(f"/api/exam/{EID}/regrade")
+    j = r.json()
+    assert r.status_code == 200 and j["ok"] and j["changed"] == len(canary) - 1
+    for a in _answers(engine, question="5"):
+        if a.id == pinned.id:
+            assert a.points == 0.25 and a.points_overridden  # manual score kept
+        elif a.final_text == "canary":
+            assert a.status == "correct" and a.points == 1
+    assert _log(engine, entity="exam", field="regrade")
+    assert any(row.note == "regrade all" for row in _log(engine, entity="answer", field="status"))
+    assert client.post("/api/exam/nope/regrade").status_code == 404
+
+
+def test_reread_changed_flag_survives_regrade_and_is_a_check(env):
+    client, engine = env
+    a = next(x for x in _answers(engine, question="2") if x.status == "correct" and not x.flags)
+    with _session(engine) as s:
+        row = s.get(dbm.Answer, a.id)
+        row.flags_json = json.dumps(["reread_changed"])
+        row.status = "review"
+        s.add(row)
+        s.commit()
+    client.post(f"/api/exam/{EID}/regrade")
+    got = next(x for x in _answers(engine) if x.id == a.id)
+    assert got.status == "review" and "reread_changed" in got.flags
+    j = _ws(client, s=got.submission_id)
+    card = j["main"].split(f'id="card-{a.id}"')[1].split("</article>")[0]
+    assert 'data-open="1"' in card and "previous correction not carried over" in card
+    review = client.get(f"/exam/{EID}/review?flag=reread_changed").text
+    assert 'value="reread_changed" selected' in review and f'"aid": {a.id}' in review
+
+
+# ------------------------------------------------------------------ re-read PDF (background job)
+
+PDF_BYTES = b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n"
+STATS = {"sheets": 9, "matched": 8, "unmatched": 1, "review": 3, "carried": 2, "reopened": 1, "dropped": 0}
+
+
+@pytest.fixture()
+def fake_rerun(monkeypatch):
+    """Stand-in for pipeline.rerun that stops mid-read until `gate` is set."""
+    from autograde import pipeline
+
+    ctl = {"calls": [], "gate": threading.Event(), "error": None}
+
+    def rerun(*, db_path, exam_id, readers, work_dir, pdf=None, progress=None):
+        ctl["calls"].append({"db_path": db_path, "exam_id": exam_id, "readers": readers,
+                             "work_dir": work_dir, "pdf": pdf})
+        progress("ingest", 9, 9)
+        progress("read", 4, 9)
+        assert ctl["gate"].wait(10)
+        if ctl["error"]:
+            raise ctl["error"]
+        progress("save", 9, 9)
+        return dict(STATS)
+
+    monkeypatch.setattr(pipeline, "rerun", rerun, raising=False)
+    monkeypatch.setattr(pipeline, "DEFAULT_READERS", ["fake:reader"], raising=False)
+    yield ctl
+    ctl["gate"].set()  # never leave a job thread waiting
+
+
+def _set_pdf(engine, path):
+    with _session(engine) as s:
+        exam = s.get(dbm.Exam, EID)
+        exam.pdf_path = str(path)
+        s.add(exam)
+        s.commit()
+
+
+def _wait_job(client, state, timeout=5.0):
+    end = time.monotonic() + timeout
+    while True:
+        j = client.get(f"/api/exam/{EID}/job").json()
+        if j["state"] == state or time.monotonic() > end:
+            return j
+        time.sleep(0.02)
+
+
+def test_reread_job_lifecycle(env, fake_rerun, tmp_path):
+    client, engine = env
+    pdf = tmp_path / "scan.pdf"
+    pdf.write_bytes(PDF_BYTES)
+    _set_pdf(engine, pdf)
+    assert client.get(f"/api/exam/{EID}/job").json() == {"state": "idle"}
+
+    r = client.post(f"/api/exam/{EID}/reread")
+    assert r.status_code == 200 and r.json()["job"]["state"] == "running"
+    j = _wait_job(client, "running")
+    for _ in range(100):  # wait for the fake to report the read phase
+        if j["phase"] == "read":
+            break
+        time.sleep(0.02)
+        j = client.get(f"/api/exam/{EID}/job").json()
+    assert (j["state"], j["phase"], j["done"], j["total"]) == ("running", "read", 4, 9)
+    assert j["exam_id"] == EID and j["started"] and j["finished"] is None
+
+    # one job at a time; no regrade of an exam that is being re-read
+    assert client.post(f"/api/exam/{EID}/reread").status_code == 409
+    assert client.post(f"/api/exam/{EID}/regrade").status_code == 409
+    page = client.get(f"/exam/{EID}").text
+    assert '"state": "running"' in page and "disabled" in page.split('data-job="regrade"')[1][:300]
+
+    fake_rerun["gate"].set()
+    j = _wait_job(client, "done")
+    assert j["state"] == "done" and j["stats"] == STATS and j["finished"]
+    call = fake_rerun["calls"][0]
+    assert call["exam_id"] == EID and call["pdf"] is None and call["readers"] == ["fake:reader"]
+    assert Path(call["work_dir"]) == tmp_path / "runs"
+    rows = _log(engine, entity="exam", field="reread_job")
+    assert [x.new for x in rows] == ["running", "done"]
+    assert "carried 2" in rows[-1].note and "reopened 1" in rows[-1].note
+    assert client.post(f"/api/exam/{EID}/regrade").status_code == 200  # free again
+    assert client.get("/api/exam/nope/job").status_code == 404
+
+
+def test_reread_failure_reports_error(env, fake_rerun, tmp_path):
+    client, engine = env
+    pdf = tmp_path / "scan.pdf"
+    pdf.write_bytes(PDF_BYTES)
+    _set_pdf(engine, pdf)
+    fake_rerun["error"] = RuntimeError("claude CLI exited with status 1")
+    fake_rerun["gate"].set()
+    assert client.post(f"/api/exam/{EID}/reread").status_code == 200
+    j = _wait_job(client, "failed")
+    assert j["state"] == "failed" and "claude CLI exited with status 1" in j["error"]
+    assert j["stats"] is None and j["finished"]
+    row = _log(engine, entity="exam", field="reread_job")[-1]
+    assert row.new == "failed" and "claude CLI exited" in row.note
+    # a failed job frees the slot
+    fake_rerun["error"] = None
+    assert client.post(f"/api/exam/{EID}/reread").status_code == 200
+    assert _wait_job(client, "done")["state"] == "done"
+
+
+def test_reread_needs_a_pdf(env, fake_rerun, tmp_path):
+    client, engine = env
+    r = client.post(f"/api/exam/{EID}/reread")  # the demo exam has no PDF recorded
+    assert r.status_code == 400 and "upload" in r.json()["detail"]
+    _set_pdf(engine, tmp_path / "gone.pdf")
+    r = client.post(f"/api/exam/{EID}/reread")
+    assert r.status_code == 400 and "missing" in r.json()["detail"]
+    assert not fake_rerun["calls"]
+    assert client.post("/api/exam/nope/reread").status_code == 404
+
+
+def test_reread_upload_saves_pdf_and_rejects_others(env, fake_rerun, tmp_path):
+    client, engine = env
+    up_dir = tmp_path / "uploads" / EID
+    r = client.post(f"/api/exam/{EID}/reread",
+                    files={"pdf": ("notes.pdf", b"hello, not a pdf", "application/pdf")})
+    assert r.status_code == 400 and "not a PDF" in r.json()["detail"]
+    assert not up_dir.exists() or not list(up_dir.iterdir())
+    assert client.get(f"/api/exam/{EID}/job").json()["state"] == "idle"
+
+    fake_rerun["gate"].set()
+    r = client.post(f"/api/exam/{EID}/reread",
+                    files={"pdf": ("../../evil name.pdf", PDF_BYTES, "application/pdf")})
+    assert r.status_code == 200, r.text
+    saved = list(up_dir.iterdir())
+    assert len(saved) == 1 and saved[0].suffix == ".pdf" and "evil" not in saved[0].name
+    assert saved[0].read_bytes() == PDF_BYTES
+    assert _wait_job(client, "done")["state"] == "done"
+    assert Path(fake_rerun["calls"][0]["pdf"]) == saved[0]
+    assert str(saved[0]) in _log(engine, entity="exam", field="reread_job")[0].note
+
+
+def test_reread_upload_size_limit(env, fake_rerun, tmp_path, monkeypatch):
+    from autograde.web import app as appmod
+    client, engine = env
+    monkeypatch.setattr(appmod, "MAX_UPLOAD", 64)
+    r = client.post(f"/api/exam/{EID}/reread",
+                    files={"pdf": ("big.pdf", PDF_BYTES + b"0" * 2000, "application/pdf")})
+    assert r.status_code == 413
+    up_dir = tmp_path / "uploads" / EID
+    assert not up_dir.exists() or not list(up_dir.iterdir())
+    assert not fake_rerun["calls"]
+
+
+def test_exam_page_shows_pdf_status_and_controls(env, tmp_path):
+    client, engine = env
+    pdf = tmp_path / "scan.pdf"
+    pdf.write_bytes(PDF_BYTES)
+    _set_pdf(engine, pdf)
+    old = time.time() - 86400
+    os.utime(pdf, (old, old))
+    html = client.get(f"/exam/{EID}").text
+    assert 'data-job="regrade"' in html and 'data-job="reread"' in html and 'id="reread-dialog"' in html
+    assert str(pdf) in html and "last read" in html
+    assert "PDF changed since last read" not in html
+    later = time.time() + 3600
+    os.utime(pdf, (later, later))
+    assert "PDF changed since last read" in client.get(f"/exam/{EID}").text
+    ws = client.get(f"/exam/{EID}/students").text
+    assert 'data-job="reread"' in ws and 'id="job-data"' in ws and "PDF changed" in ws
+
+
+def test_exam_actions_require_login_when_password_set(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOGRADE_PASSWORD", "invented-test-password")
+    db_path = tmp_path / "t.db"
+    demo.seed_demo(db_path, tmp_path / "pages")
+    client = TestClient(create_app(db_path))
+    assert client.post(f"/api/exam/{EID}/regrade").status_code == 401
+    assert client.get(f"/api/exam/{EID}/job").status_code == 401
+    r = client.post(f"/api/exam/{EID}/reread", files={"pdf": ("a.pdf", PDF_BYTES, "application/pdf")})
+    assert r.status_code == 401
+    assert not (tmp_path / "uploads").exists()

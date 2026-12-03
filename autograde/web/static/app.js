@@ -157,6 +157,7 @@
 
   document.addEventListener('keydown', (e) => {
     if (e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (document.querySelector('dialog[open]')) return; // a modal owns the keyboard; Escape closes it
     const t = e.target;
     if (t.matches && t.matches('input, textarea, select, [contenteditable]')) {
       if (e.key === 'Escape') {
@@ -491,4 +492,180 @@
     return { key, refresh, select };
   }
   if (page === 'students' && document.getElementById('ws-data')) WS = initWorkspace();
+
+  // ---------------------------------------------------------------- regrade all / re-read PDF
+  function initJobs() {
+    const J = readJSON('job-data');
+    if (!J) return;
+    const bar = $('#jobbar');
+    const msg = $('.jobbar-msg', bar);
+    const prog = $('.jobbar-progress', bar);
+    const reload = $('.jobbar-reload', bar);
+    const closeBtn = $('.jobbar-close', bar);
+    const dialog = $('#reread-dialog');
+    const form = $('#reread-form');
+    const errEl = $('.dialog-error', form);
+    const PHASE = { ingest: 'rendering pages', read: 'reading sheets with Claude', save: 'saving results' };
+    const UNIT = { ingest: 'pages', read: 'sheets', save: 'sheets' };
+    const dismissKey = 'ag-job-dismissed:' + J.exam;
+    let timer = null;
+    let sawRunning = false;
+    let last = null; // the job state shown last
+
+    const num = (v) => (typeof v === 'number' ? v : 0);
+    const plural = (k, one, many) => `${k} ${k === 1 ? one : (many || one + 's')}`;
+    const setDisabled = (on) => $$('[data-job]').forEach((b) => { b.disabled = on; });
+
+    function doneText(st) {
+      const s = st || {};
+      let t = `Re-read ${plural(num(s.sheets), 'sheet')}: ${plural(num(s.carried), 'correction')} kept, `
+        + `${num(s.reopened)} sent back to review, ${num(s.dropped)} dropped.`;
+      if (num(s.unmatched)) t += ` ${plural(num(s.unmatched), 'sheet')} matched no student.`;
+      return t;
+    }
+
+    function reloadUrl() {
+      // sheet ids may change in a re-read: keep a student selection, drop a sheet one
+      const u = new URL(location.href);
+      u.searchParams.delete('s');
+      return u.toString();
+    }
+
+    function show(job) {
+      last = job;
+      const running = job.state === 'running';
+      const other = !running && job.busy_exam;
+      setDisabled(running || Boolean(other));
+      reload.hidden = true;
+      closeBtn.hidden = true;
+      prog.hidden = true;
+      bar.className = 'jobbar';
+      if (running) {
+        sawRunning = true;
+        const unit = UNIT[job.phase] || 'items';
+        const count = job.total ? ` (${job.phase === 'read' ? 'read ' : ''}${job.done}/${job.total} ${unit})` : '';
+        msg.textContent = `Re-reading the PDF: ${PHASE[job.phase] || 'working'}${count}. This takes a few minutes.`;
+        if (job.total) {
+          prog.hidden = false;
+          prog.firstElementChild.style.width = `${Math.min(100, (100 * job.done) / job.total)}%`;
+        }
+        bar.classList.add('jb-running');
+        bar.hidden = false;
+        return;
+      }
+      if (other) {
+        msg.textContent = `Another exam (${job.busy_exam}) is being re-read. Regrade and re-read are available when it finishes.`;
+        bar.classList.add('jb-wait');
+        bar.hidden = false;
+        return;
+      }
+      const finished = job.finished ? Date.parse(job.finished) : 0;
+      const recent = finished && Date.now() - finished < 6 * 3600 * 1000;
+      if ((job.state === 'done' || job.state === 'failed') && recent
+          && localStorage.getItem(dismissKey) !== job.started) {
+        if (job.state === 'done') {
+          msg.textContent = doneText(job.stats);
+          bar.classList.add('jb-done');
+          if (sawRunning) { reload.href = reloadUrl(); reload.hidden = false; }
+        } else {
+          msg.textContent = `Re-read failed: ${job.error || 'unknown error'}`;
+          bar.classList.add('jb-failed');
+        }
+        closeBtn.hidden = false;
+        bar.hidden = false;
+        return;
+      }
+      bar.hidden = true;
+    }
+
+    async function poll() {
+      clearTimeout(timer);
+      let job;
+      try {
+        job = await request(J.urls.job, { headers: { Accept: 'application/json' } });
+      } catch (_) {
+        timer = setTimeout(poll, 10000); // server restarting or offline: keep trying, slower
+        return;
+      }
+      const wasRunning = sawRunning;
+      show(job);
+      if (job.state === 'running' || job.busy_exam) {
+        timer = setTimeout(poll, 3000);
+      } else if (wasRunning && job.state === 'done' && !WS) {
+        location.href = reloadUrl(); // the overview has nothing to lose: refresh it once
+      }
+    }
+
+    async function regrade(btn) {
+      btn.setAttribute('aria-busy', 'true');
+      try {
+        const r = await post(J.urls.regrade);
+        const text = `Regraded ${plural(r.regraded, 'answer')}: ${r.changed} changed`;
+        if (WS && $('#ws-main .ws-detail')) {
+          await WS.refresh({ sidebar: true });
+          showFlash(text);
+        } else {
+          flashNext(text);
+          location.reload();
+        }
+      } catch (err) {
+        showFlash(err.message, 'bad');
+      } finally {
+        btn.removeAttribute('aria-busy');
+      }
+    }
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const submit = $('button[type=submit]', form);
+      const file = form.elements.pdf.files[0];
+      const fd = new FormData();
+      if (file) {
+        if (file.size > J.max_mb * 1024 * 1024) {
+          errEl.textContent = `That file is larger than ${J.max_mb} MB.`;
+          errEl.hidden = false;
+          return;
+        }
+        fd.append('pdf', file);
+      }
+      errEl.hidden = true;
+      const label = submit.textContent;
+      submit.textContent = file ? 'Uploading…' : 'Starting…';
+      submit.setAttribute('aria-busy', 'true');
+      try {
+        const r = await request(J.urls.reread, { method: 'POST', body: fd });
+        dialog.close();
+        show(r.job);
+        showFlash('Re-read started');
+        clearTimeout(timer);
+        timer = setTimeout(poll, 3000);
+      } catch (err) {
+        errEl.textContent = err.message;
+        errEl.hidden = false;
+      } finally {
+        submit.removeAttribute('aria-busy');
+        submit.textContent = label;
+      }
+    });
+    $('[data-close]', form).addEventListener('click', () => dialog.close());
+    closeBtn.addEventListener('click', () => {
+      if (last && last.started) localStorage.setItem(dismissKey, last.started);
+      bar.hidden = true;
+    });
+    document.addEventListener('click', (e) => {
+      const b = e.target.closest('button[data-job]');
+      if (!b || b.disabled) return;
+      if (b.dataset.job === 'regrade') {
+        regrade(b);
+      } else if (b.dataset.job === 'reread') {
+        errEl.hidden = true;
+        form.reset();
+        dialog.showModal();
+      }
+    });
+
+    show(J.state);
+    if (J.state.state === 'running' || J.state.busy_exam) timer = setTimeout(poll, 3000);
+  }
+  initJobs();
 })();

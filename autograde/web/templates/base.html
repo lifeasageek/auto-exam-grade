@@ -24,6 +24,7 @@
   {% endif %}
 </header>
 <div id="flash" role="status" aria-live="polite" hidden></div>
+{% block before_main %}{% endblock %}
 <main class="{% block mainclass %}wrap{% endblock %}">
 {% block content %}{% endblock %}
 </main>

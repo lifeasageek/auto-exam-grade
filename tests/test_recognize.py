@@ -273,8 +273,11 @@ def test_read_batch_uses_batches_api(tmp_path):
     reader = ClaudeReader(client=client)
     reader._sleep = lambda s: None
 
-    out = read_batch(reader, sheets, spec, poll_interval=0)
+    finished: list[int] = []
+    out = read_batch(reader, sheets, spec, poll_interval=0,
+                     on_done=lambda sh: finished.append(sh.sheet_index))
     assert [r.student_id_text for r in out] == ["A", "B", "C"]
+    assert sorted(finished) == [0, 1, 2]
     assert batches.polls == 1
     assert [r["custom_id"] for r in batches.created] == ["sheet-0", "sheet-1", "sheet-2"]
     params = batches.created[0]["params"]
@@ -290,8 +293,11 @@ def test_read_batch_plain_loop_for_other_readers(tmp_path):
     path = tmp_path / "r.json"
     reading = SheetReading(reader="manual", student_id_text="X", name_text="Y", answers=[])
     save_readings(path, [(0, reading), (1, reading.model_copy(update={"student_id_text": "Z"}))])
-    out = read_batch(ImportReader(path), [make_sheet(tmp_path, 1), make_sheet(tmp_path, 0)], make_spec())
+    finished: list[int] = []
+    out = read_batch(ImportReader(path), [make_sheet(tmp_path, 1), make_sheet(tmp_path, 0)], make_spec(),
+                     on_done=lambda sh: finished.append(sh.sheet_index))
     assert [r.student_id_text for r in out] == ["Z", "X"]
+    assert finished == [1, 0]
 
 
 # ------------------------------------------------------------------ import reader / factory
@@ -495,8 +501,10 @@ def test_read_batch_claude_code_thread_pool(tmp_path, fake_run, monkeypatch):
     fake_run([])
     monkeypatch.setattr(recognize.subprocess, "run", run)
     reader = ClaudeCodeReader(max_workers=3)
-    out = read_batch(reader, sheets, make_spec())
+    finished: list[int] = []
+    out = read_batch(reader, sheets, make_spec(), on_done=lambda sh: finished.append(sh.sheet_index))
     assert [r.student_id_text for r in out] == ["id-0", "id-1", "id-2", "", "id-4"]
+    assert sorted(finished) == [0, 1, 2, 3, 4]  # once per sheet, failed ones included
     failed = out[3]
     assert failed.reader == "claude-code" and failed.header_confidence == "low"
     assert all(a.blank and a.confidence == "low" for a in failed.answers)

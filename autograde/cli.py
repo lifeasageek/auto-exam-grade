@@ -53,8 +53,9 @@ def run(
     session: Optional[str] = typer.Option(None, help="session in the answer key, e.g. 2026-11-17"),
     exam: Optional[Path] = typer.Option(None, help="exam.yaml (metadata + key), or overrides with --course"),
     roster: Optional[Path] = typer.Option(None, help="roster.csv (student_id,name)"),
-    reader: list[str] = typer.Option(["claude-code:opus"],
-                                     help="reader spec, repeatable: claude-code[:model] (uses your Claude subscription via the claude CLI) or import:readings.json"),
+    reader: Optional[list[str]] = typer.Option(
+        None, help="reader spec, repeatable: claude-code[:model] (uses your Claude subscription via the "
+                   "claude CLI) or import:readings.json; default: pipeline.DEFAULT_READERS (claude-code:opus)"),
     db: Path = typer.Option(Path("data/grades.db"), help="SQLite database"),
     work: Path = typer.Option(Path("data/runs"), help="where page images are written"),
     kind: Optional[str] = typer.Option(None, help="override: quiz or exam"),
@@ -62,7 +63,7 @@ def run(
     verbose: bool = typer.Option(False, "-v"),
 ):
     """Grade one PDF and store results for review."""
-    from .pipeline import ExamExists, run as run_pipeline
+    from .pipeline import DEFAULT_READERS, ExamExists, run as run_pipeline
 
     logging.basicConfig(level=logging.INFO if verbose else logging.WARNING, format="%(message)s")
     spec, students = _load_inputs(course, session, exam, roster)
@@ -71,7 +72,7 @@ def run(
     db.parent.mkdir(parents=True, exist_ok=True)
     try:
         stats = run_pipeline(db_path=db, spec=spec, roster=students, pdf=pdf,
-                             readers=reader, work_dir=work, replace=replace)
+                             readers=reader or DEFAULT_READERS, work_dir=work, replace=replace)
     except ExamExists as e:
         typer.echo(f"error: {e}", err=True)
         raise typer.Exit(1)

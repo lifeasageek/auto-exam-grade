@@ -633,3 +633,66 @@ main.ws {
 .card-typo { margin: 4px 0 0; }
 .typo-count, .typo-ink { color: var(--part); font-weight: 700; font-size: 12.5px; white-space: nowrap; text-decoration: none; }
 .chip-typo[aria-pressed="false"] { color: var(--part); }
+
+/* ---------------------------------------------------------------- regrade all / re-read PDF */
+.jobctl { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.page-head .jobctl { margin-left: auto; }
+.pill.sm { font-size: 11.5px; padding: 0 7px; }
+.pdfline {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px;
+  margin: 12px 0 0; padding-top: 10px; border-top: 1px solid var(--rule-soft); color: var(--pencil);
+}
+.pdfline > span:first-child { font-weight: 600; }
+.pdfline code, .pdfinfo code {
+  font-size: 12.5px; color: var(--ink); background: var(--rule-soft);
+  padding: 0 5px; border-radius: var(--radius-s); overflow-wrap: anywhere;
+}
+.jobbar {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 8px 20px; font-size: 14px; font-weight: 600; border-bottom: 1px solid var(--rule);
+}
+.jobbar.jb-running, .jobbar.jb-wait { background: var(--key-tint); color: var(--key); border-color: #bcd0f0; }
+.jobbar.jb-done { background: var(--ok-tint); color: var(--ok); border-color: #a9d4b8; }
+.jobbar.jb-failed { background: var(--bad-tint); color: var(--bad); border-color: #efbdb8; }
+.jobbar-ico {
+  display: inline-grid; place-items: center; width: 22px; height: 22px; flex: none;
+  border-radius: 50%; color: #fff; font-size: 12px; font-weight: 800;
+}
+.jb-running .jobbar-ico { border: 3px solid rgba(29, 78, 158, .22); border-top-color: var(--key); animation: jb-spin 1s linear infinite; }
+.jb-wait .jobbar-ico { background: var(--key); }
+.jb-wait .jobbar-ico::before { content: "…"; }
+.jb-done .jobbar-ico { background: var(--ok); }
+.jb-done .jobbar-ico::before { content: "✓"; }
+.jb-failed .jobbar-ico { background: var(--bad); }
+.jb-failed .jobbar-ico::before { content: "!"; }
+@keyframes jb-spin { to { transform: rotate(360deg); } }
+.jobbar-body { flex: 1 1 320px; min-width: 0; }
+.jobbar-msg { margin: 0; }
+.jobbar-progress { margin-top: 5px; max-width: 420px; background: rgba(255, 255, 255, .8); }
+.jobbar-progress > span { background: var(--key); transition: width .4s; }
+.jobbar-close {
+  font: 700 18px/1 var(--font); color: inherit; background: none; border: 0; cursor: pointer;
+  padding: 2px 7px; border-radius: var(--radius-s);
+}
+.jobbar-close:hover { background: rgba(255, 255, 255, .6); }
+
+dialog.reread {
+  width: min(560px, 94vw); padding: 18px 20px; color: var(--ink); background: var(--paper);
+  border: 1px solid var(--rule); border-radius: var(--radius-m); box-shadow: 0 16px 48px rgba(28, 42, 61, .28);
+}
+dialog.reread::backdrop { background: rgba(28, 42, 61, .35); }
+dialog.reread h2 { margin: 0 0 12px; }
+.pdfinfo { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 14px; margin: 0 0 8px; font-size: 13.5px; }
+.pdfinfo dt { color: var(--pencil); font-weight: 600; }
+.pdfinfo dd { margin: 0; min-width: 0; }
+.reread .field { display: flex; margin: 12px 0; font-size: 12.5px; }
+.reread input[type="file"] { font-size: 13.5px; padding: 6px; }
+.warnbox { padding: 8px 12px; background: var(--warn-tint); color: var(--warn); border-radius: var(--radius-s); font-size: 13.5px; }
+.warnbox p { margin: 0 0 4px; }
+.warnbox p:last-child { margin: 0; }
+.dialog-error { margin: 10px 0 0; font-weight: 600; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.jobctl-compact .btn { flex: 1 1 auto; justify-content: center; }
+@media (prefers-reduced-motion: reduce) {
+  .jb-running .jobbar-ico { animation: none; }
+}

@@ -130,13 +130,16 @@ GradeStatus = Literal["correct", "wrong", "review"]
 #   missing          question not found on the sheet
 #   other_language   wrong answer written in another language than the key (maybe a translation)
 #   typo             small spelling error, graded correct with full marks (informational)
+#   reread_changed   a re-read of the PDF changed the reading of an answer that had a
+#                    manual correction; the correction was not carried over (pipeline.rerun)
 FLAGS = [
     "reader_disagree", "low_confidence", "blank", "near_miss", "hedged",
     "crossed_out", "multiple_answers", "unparseable", "missing", "other_language", "typo",
+    "reread_changed",
 ]
 # flags that force status "review" even if the auto-grade looks certain
 REVIEW_FLAGS = {"reader_disagree", "low_confidence", "near_miss", "hedged", "multiple_answers",
-                "unparseable", "other_language", "missing"}
+                "unparseable", "other_language", "missing", "reread_changed"}
 
 
 class GradeResult(BaseModel):

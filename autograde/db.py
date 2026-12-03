@@ -130,6 +130,20 @@ def apply_grade(ans: Answer, g: GradeResult) -> None:
         ans.flags_json = json.dumps(g.flags)
 
 
+def accepted_answers(session: Session, exam_id: str) -> dict[int, bool]:
+    """Latest "accepted" marker per answer id, from the ChangeLog (same rule as the dashboard)."""
+    rows = session.exec(select(ChangeLog.entity_id, ChangeLog.new).where(
+        ChangeLog.exam_id == exam_id, ChangeLog.entity == "answer", ChangeLog.field == "accepted")
+        .order_by(ChangeLog.id)).all()
+    out: dict[int, bool] = {}
+    for eid, new in rows:
+        try:
+            out[int(eid)] = new == "true"
+        except ValueError:
+            pass
+    return out
+
+
 def submissions_for(session: Session, exam_id: str) -> list[Submission]:
     return list(session.exec(select(Submission).where(Submission.exam_id == exam_id)
                              .order_by(Submission.sheet_index)))

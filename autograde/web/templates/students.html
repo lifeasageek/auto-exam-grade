@@ -1,11 +1,14 @@
 {% extends "base.html" %}
 {% import "_ui.html" as ui %}
+{% import "_jobctl.html" as jc %}
 {% block title %}{% if sel and sel.row %}{{ sel.row.name }} | {% endif %}{{ exam.title }}{% endblock %}
 {% block page %}students{% endblock %}
 {% block mainclass %}ws{% endblock %}
+{% block before_main %}{{ jc.panel(exam, job) }}{% endblock %}
 {% block content %}
 <aside class="ws-side" aria-label="Students">
   <div class="ws-side-head">
+    {{ jc.buttons(job, compact=true) }}
     <div class="chips" role="group" aria-label="Show">
       <button type="button" class="chip" data-show="" aria-pressed="{{ 'true' if not show else 'false' }}">All <span class="num" data-count="all">{{ counts.all }}</span></button>
       <button type="button" class="chip chip-check" data-show="check" aria-pressed="{{ 'true' if show == 'check' else 'false' }}"><span aria-hidden="true">?</span> Needs check <span class="num" data-count="check">{{ counts.check }}</span></button>

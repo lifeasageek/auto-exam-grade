@@ -1,0 +1,67 @@
+{# "Regrade all" and "Re-read PDF" controls. `job` comes from app.job_ctx: pdf, state, urls. #}
+
+{% macro buttons(job, compact=false) -%}
+{% set busy = job.state.state == 'running' or job.state.busy_exam %}
+<div class="jobctl{% if compact %} jobctl-compact{% endif %}">
+  <button type="button" class="btn{% if compact %} sm{% endif %}" data-job="regrade"
+          title="Grade every answer again against the current answer key. Manual scores are kept."
+          {% if busy %}disabled{% endif %}><span aria-hidden="true">↻</span> Regrade all</button>
+  <button type="button" class="btn{% if compact %} sm{% endif %}" data-job="reread" aria-haspopup="dialog"
+          title="Read every sheet in the PDF again with Claude (takes a few minutes)"
+          {% if busy %}disabled{% endif %}>Re-read PDF…</button>
+  {% if job.pdf.changed %}<span class="pill pill-warn{% if compact %} sm{% endif %}" title="The PDF file was modified after the sheets were last read">{{ "PDF changed" if compact else "PDF changed since last read" }}</span>{% endif %}
+</div>
+{%- endmacro %}
+
+{% macro pdfline(job) -%}
+{% set p = job.pdf %}
+<p class="pdfline sm">
+  <span>Source PDF</span>
+  {% if not p.path %}<span>none recorded</span>
+  {% else %}<code title="{{ p.path }}">{{ p.path }}</code>
+    {% if p.exists %}<span>modified <span class="num">{{ p.mtime }}</span></span>
+    {% else %}<span class="t-bad">file not found</span>{% endif %}
+  {% endif %}
+  {% if p.last_read %}<span>last read <span class="num">{{ p.last_read }}</span></span>{% endif %}
+  {% if p.changed %}<span class="pill pill-warn">PDF changed since last read</span>{% endif %}
+</p>
+{%- endmacro %}
+
+{# Progress banner, the re-read dialog and the data for app.js; include once per page. #}
+{% macro panel(exam, job) -%}
+{% set p = job.pdf %}
+<div id="jobbar" class="jobbar" role="status" aria-live="polite" hidden>
+  <span class="jobbar-ico" aria-hidden="true"></span>
+  <div class="jobbar-body">
+    <p class="jobbar-msg"></p>
+    <div class="progress jobbar-progress" hidden><span></span></div>
+  </div>
+  <a class="btn sm jobbar-reload" href="" hidden>Reload to see the results</a>
+  <button type="button" class="jobbar-close" aria-label="Dismiss" hidden>×</button>
+</div>
+<dialog id="reread-dialog" class="reread" aria-labelledby="reread-title">
+  <form id="reread-form">
+    <h2 id="reread-title">Re-read the PDF</h2>
+    <dl class="pdfinfo">
+      <dt>Current PDF</dt>
+      <dd>{% if p.path %}<code>{{ p.path }}</code>{% if not p.exists %} <span class="t-bad">file not found</span>{% endif %}{% else %}none recorded{% endif %}</dd>
+      <dt>File modified</dt><dd class="num">{{ p.mtime or "—" }}</dd>
+      <dt>Last read</dt><dd class="num">{{ p.last_read or "—" }}</dd>
+    </dl>
+    {% if p.changed %}<p><span class="pill pill-warn">PDF changed since last read</span></p>{% endif %}
+    <label class="field"><span>Replace with another PDF (optional, up to {{ job.max_mb }} MB)</span>
+      <input type="file" name="pdf" accept=".pdf,application/pdf"></label>
+    <div class="warnbox">
+      <p><b>Every sheet is read again with Claude. This takes a few minutes.</b></p>
+      <p>Your corrections are kept unless the reading of that answer changed; those answers go back to “Needs check”.
+        Regrade and re-read stay disabled until it finishes.</p>
+    </div>
+    <p class="dialog-error t-bad" role="alert" hidden></p>
+    <div class="dialog-actions">
+      <button type="button" class="btn" data-close>Cancel</button>
+      <button type="submit" class="btn btn-primary">Start re-read</button>
+    </div>
+  </form>
+</dialog>
+<script id="job-data" type="application/json">{{ {"exam": exam.id, "urls": job.urls, "state": job.state, "max_mb": job.max_mb}|tojson }}</script>
+{%- endmacro %}

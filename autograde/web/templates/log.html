@@ -19,7 +19,8 @@
         <span class="muted sm">{{ d.sub_label(d.sub_by_id[sid]) }}</span>
       {% elif r.entity == "submission" and (r.entity_id|int) in d.sub_by_id %}
         <a href="/exam/{{ exam.id }}/sheet/{{ r.entity_id }}">Sheet {{ d.sub_by_id[r.entity_id|int].sheet_index + 1 }}</a>
-      {% elif r.entity == "exam" %}<a href="/exam/{{ exam.id }}/key">Answer key</a>
+      {% elif r.entity == "exam" and r.field.startswith("q") %}<a href="/exam/{{ exam.id }}/key">Answer key</a>
+      {% elif r.entity == "exam" %}<a href="/exam/{{ exam.id }}">Exam</a>
       {% else %}{{ r.entity }} {{ r.entity_id }}{% endif %}
     </td>
     <td>{{ r.field }}</td>

@@ -32,6 +32,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 import pymupdf
@@ -170,8 +171,12 @@ def detect_orientation(img: Image.Image) -> OrientationResult:
 # ------------------------------------------------------------------ public API
 
 def ingest_pdf(pdf_path: str | Path, out_dir: str | Path, pages_per_student: int = 1,
-               dpi: int = 200) -> list[SheetImages]:
-    """Render every PDF page to an upright PNG in out_dir/pages/ and group pages per student."""
+               dpi: int = 200,
+               on_page: Callable[[int, int], None] | None = None) -> list[SheetImages]:
+    """Render every PDF page to an upright PNG in out_dir/pages/ and group pages per student.
+
+    on_page(done, total), if given, is called with done=0 before the first page and
+    after each rendered page (progress reporting)."""
     if pages_per_student < 1:
         raise ValueError("pages_per_student must be >= 1")
     pages_dir = Path(out_dir) / "pages"
@@ -179,6 +184,9 @@ def ingest_pdf(pdf_path: str | Path, out_dir: str | Path, pages_per_student: int
 
     pages: list[PageImage] = []
     with pymupdf.open(str(pdf_path)) as doc:
+        total = len(doc)
+        if on_page:
+            on_page(0, total)
         for i, page in enumerate(doc):
             pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csRGB, alpha=False)
             img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
@@ -194,6 +202,8 @@ def ingest_pdf(pdf_path: str | Path, out_dir: str | Path, pages_per_student: int
                 rotation_confidence="high" if orient.confident else "low",
                 width=img.width, height=img.height,
             ))
+            if on_page:
+                on_page(i + 1, total)
 
     if len(pages) % pages_per_student:
         log.warning("%d pages is not a multiple of pages_per_student=%d; last sheet has %d page(s)",

@@ -21,7 +21,8 @@ from typer.testing import CliRunner
 from autograde import db as dbm
 from autograde.cli import app
 from autograde.course import load_course
-from autograde.pipeline import ExamExists, run as run_pipeline
+from autograde import grading
+from autograde.pipeline import ExamExists, rerun, run as run_pipeline
 
 COURSE_NAME = "course-z"
 SESSION = "2031-03-04"
@@ -132,9 +133,9 @@ def make_page(header: str, lines: list[str]) -> Image.Image:
 ANSWER_WORDS = ["widgets", "(2)", "async", "control flow", "tag"]
 
 
-def write_pdf(path: Path, flip: set[int] = frozenset({FLIPPED_PAGE})) -> Path:
+def write_pdf(path: Path, flip: set[int] = frozenset({FLIPPED_PAGE}), n: int = len(SHEETS)) -> Path:
     doc = pymupdf.open()
-    for i in range(len(SHEETS)):
+    for i in range(n):
         img = make_page(f"20311000{i + 1}  student {i}", [
             f"{q}. {' '.join(ANSWER_WORDS[(i + k) % len(ANSWER_WORDS)] for k in range(q))}"
             for q in range(1, 4)])
@@ -288,7 +289,10 @@ def test_run_cli_output_and_db(env):
             p = pages[0]
             assert p["pdf_page"] == sub.sheet_index
             assert Path(p["path"]).is_file()
-            assert Path(p["path"]).parent == env["work"] / EXAM_ID / "pages"
+            # each run renders into its own folder: work/<exam>/<timestamp>-<random>/pages
+            run_dir = Path(p["path"]).parent.parent
+            assert Path(p["path"]).parent.name == "pages"
+            assert run_dir.parent == env["work"] / EXAM_ID
             assert p["rotation"] == (180 if sub.sheet_index == FLIPPED_PAGE else 0)
             assert p["rotation_confidence"] == "high"
             assert p["height"] > p["width"]
@@ -431,7 +435,7 @@ def test_exam_and_roster_files(env):
         assert [sub.student_id for sub in subs] == ["2031-10001", "2031-10003", "2031-10002"]
         q1 = next(a for a in dbm.answers_for(s, subs[0].id) if a.question == "1")
         assert (q1.points, q1.max_points, q1.status) == (2.0, 2.0, "correct")
-        assert (env["work"] / "quiz-yaml-1" / "pages" / "page-002.png").is_file()
+        assert len(list((env["work"] / "quiz-yaml-1").glob("*/pages/page-002.png"))) == 1
 
 
 def test_course_with_exam_overrides_and_roster(env):
@@ -481,3 +485,313 @@ def test_failed_replace_keeps_old_exam(env):
     assert after["exam"] == before["exam"]
     assert after["subs"] == before["subs"]
     assert after["answers"] == before["answers"]
+
+
+# ------------------------------------------------------------------ rerun (keeps corrections)
+
+# sheet -> student in the fixture run (EXPECTED)
+KIM, ALICE, SEO, BOB = "2031-10001", "2031-10002", "2031-10003", "2031-10004"
+
+
+def first_run(env: dict) -> None:
+    res = run_cli(env)
+    assert res.exit_code == 0, res.output
+
+
+def do_rerun(env: dict, readings: Path | None = None, **kw) -> dict:
+    return rerun(db_path=env["db"], exam_id=EXAM_ID, work_dir=env["work"],
+                 readers=[f"import:{readings or env['readings']}"], **kw)
+
+
+def answer_of(s: Session, student: str, q: str) -> dbm.Answer:
+    sub = next(sub for sub in dbm.submissions_for(s, EXAM_ID) if sub.student_id == student)
+    return next(a for a in dbm.answers_for(s, sub.id) if a.question == q)
+
+
+def sub_of(s: Session, student: str) -> dbm.Submission:
+    return next(sub for sub in dbm.submissions_for(s, EXAM_ID) if sub.student_id == student)
+
+
+def make_corrections(env: dict) -> dict:
+    """The kinds of manual corrections the dashboard makes (same DB writes as web/app.py)."""
+    with Session(dbm.get_engine(env["db"])) as s:
+        spec = s.get(dbm.Exam, EXAM_ID).spec
+        # Kim Q3 (hedged, review): accepted as shown
+        a = answer_of(s, KIM, "3")
+        dbm.record_change(s, exam_id=EXAM_ID, entity="answer", entity_id=a.id, field="accepted",
+                          old=False, new=True, note="accepted")
+        # Seo Q1 (answered in Korean): full points given by hand
+        a = answer_of(s, SEO, "1")
+        a.points, a.status, a.points_overridden = 1.0, "correct", True
+        dbm.record_change(s, exam_id=EXAM_ID, entity="answer", entity_id=a.id, field="points",
+                          old=0.0, new=1.0, note="points set manually")
+        s.add(a)
+        # Alice Q1 (read as blank): text corrected, then regraded from the corrected text,
+        # which also replaces auto_json (as the dashboard's _regrade does)
+        a = answer_of(s, ALICE, "1")
+        a.final_text, a.text_overridden = "widget", True
+        dbm.apply_grade(a, grading.grade_text(spec.questions[0], "widget", spec.near_miss_distance))
+        dbm.record_change(s, exam_id=EXAM_ID, entity="answer", entity_id=a.id, field="final_text",
+                          old="", new="widget", note="text corrected")
+        s.add(a)
+        # Kim's sheet marked done
+        sub = sub_of(s, KIM)
+        sub.reviewed = True
+        s.add(sub)
+        s.commit()
+    return {}
+
+
+def full_state(db_path: Path) -> dict:
+    snap = db_snapshot(db_path)
+    with Session(dbm.get_engine(db_path)) as s:
+        subs = dbm.submissions_for(s, EXAM_ID)
+        snap["detail"] = [(a.id, a.final_text, a.text_overridden, a.points_overridden, a.auto_json)
+                          for sub in subs for a in dbm.answers_for(s, sub.id)]
+        snap["sub_detail"] = [(sub.id, sub.reviewed, sub.match_json, sub.pages_json) for sub in subs]
+        snap["changelog"] = [c.model_dump() for c in s.exec(select(dbm.ChangeLog))]
+    return snap
+
+
+def test_rerun_carries_corrections_when_reading_unchanged(env):
+    first_run(env)
+    make_corrections(env)
+
+    stats = do_rerun(env)
+    assert stats == {"sheets": 3, "matched": 3, "unmatched": 0, "review": 0,
+                     "carried": 3, "reopened": 0, "dropped": 0}
+
+    with Session(dbm.get_engine(env["db"])) as s:
+        accepted = dbm.accepted_answers(s, EXAM_ID)
+        kim3 = answer_of(s, KIM, "3")
+        assert accepted.get(kim3.id) is True
+        assert (kim3.status, kim3.flags, kim3.points) == ("review", ["hedged"], 1.0)
+
+        seo1 = answer_of(s, SEO, "1")
+        assert (seo1.points, seo1.status, seo1.points_overridden) == (1.0, "correct", True)
+        assert seo1.flags == ["other_language"]
+        assert not accepted.get(seo1.id)
+
+        alice1 = answer_of(s, ALICE, "1")
+        assert (alice1.final_text, alice1.text_overridden) == ("widget", True)
+        # graded from the corrected text
+        assert (alice1.points, alice1.status, alice1.points_overridden) == (1.0, "correct", False)
+        assert alice1.auto.final_text == "widget"
+
+        assert sub_of(s, KIM).reviewed is True
+        assert sub_of(s, SEO).reviewed is False and sub_of(s, ALICE).reviewed is False
+
+        # uncorrected answers are just the fresh auto-grade
+        kim1 = answer_of(s, KIM, "1")
+        assert (kim1.status, kim1.text_overridden, kim1.points_overridden) == ("correct", False, False)
+        assert not accepted.get(kim1.id)
+        assert len(s.exec(select(dbm.Answer)).all()) == 9
+
+        exam_log = s.exec(select(dbm.ChangeLog).where(dbm.ChangeLog.entity == "exam")).all()
+        assert [(c.field, c.new) for c in exam_log] == [("reread", str(env["pdf"]))]
+        assert "3 carried, 0 reopened, 0 dropped" in exam_log[0].note
+
+
+def test_rerun_reopens_corrections_when_reading_changed(env):
+    first_run(env)
+    make_corrections(env)
+    sheets = json.loads(json.dumps(SHEETS))
+    sheets[0]["answers"][2] = _ans("3", "asynchronously")  # Kim Q3 (accepted) now reads differently
+    sheets[1]["answers"][0] = _ans("1", "widgets")  # Seo Q1 (points override) too
+    sheets[2]["answers"][0] = _ans("1", "  ", blank=True)  # Alice Q1: still blank (whitespace only)
+    changed = write_readings(env["tmp"] / "changed.json", "import-a", sheets)
+
+    stats = do_rerun(env, changed)
+    assert stats == {"sheets": 3, "matched": 3, "unmatched": 0, "review": 2,
+                     "carried": 1, "reopened": 2, "dropped": 0}
+
+    with Session(dbm.get_engine(env["db"])) as s:
+        accepted = dbm.accepted_answers(s, EXAM_ID)
+        for student, q in [(KIM, "3"), (SEO, "1")]:
+            a = answer_of(s, student, q)
+            assert a.status == "review"
+            assert "reread_changed" in a.flags
+            assert not a.points_overridden and not a.text_overridden
+            assert not accepted.get(a.id)  # also: no stale marker on a reused id
+            logs = s.exec(select(dbm.ChangeLog).where(
+                dbm.ChangeLog.entity == "answer", dbm.ChangeLog.entity_id == str(a.id),
+                dbm.ChangeLog.field == "reread")).all()
+            assert len(logs) == 1
+            assert logs[0].note == "re-read changed the reading; previous correction not carried over"
+        seo1 = answer_of(s, SEO, "1")
+        assert seo1.points == 1.0  # the fresh auto-grade of "widgets"
+        log = s.exec(select(dbm.ChangeLog).where(dbm.ChangeLog.field == "reread",
+                                                 dbm.ChangeLog.entity_id == str(seo1.id))).one()
+        assert "위젯" in log.old and "points set to 1/1" in log.old and log.new == "widgets"
+        kim3_log = s.exec(select(dbm.ChangeLog).where(
+            dbm.ChangeLog.field == "reread",
+            dbm.ChangeLog.entity_id == str(answer_of(s, KIM, "3").id))).one()
+        assert "accepted" in kim3_log.old
+
+        alice1 = answer_of(s, ALICE, "1")
+        assert (alice1.final_text, alice1.text_overridden, alice1.status) == ("widget", True, "correct")
+        # Kim's sheet had a reopened answer: no longer marked done
+        assert sub_of(s, KIM).reviewed is False
+
+
+def test_rerun_drops_corrections_of_missing_sheet(env):
+    first_run(env)
+    make_corrections(env)
+    two = write_pdf(env["tmp"] / "rescan.pdf", n=2)  # Alice's sheet (sheet 2) is gone
+    readings = write_readings(env["tmp"] / "two.json", "import-a", indices=[0, 1])
+
+    stats = do_rerun(env, readings, pdf=two)
+    assert stats == {"sheets": 2, "matched": 2, "unmatched": 0, "review": 0,
+                     "carried": 2, "reopened": 0, "dropped": 1}
+    with Session(dbm.get_engine(env["db"])) as s:
+        assert s.get(dbm.Exam, EXAM_ID).pdf_path == str(two)
+        assert [sub.student_id for sub in dbm.submissions_for(s, EXAM_ID)] == [KIM, SEO]
+        note = s.exec(select(dbm.ChangeLog).where(dbm.ChangeLog.entity == "exam")).one().note
+        assert f"{ALICE} Q1" in note
+
+
+def set_manual(env: dict, sheet_index: int, student: str) -> None:
+    """Like the dashboard's assign action."""
+    with Session(dbm.get_engine(env["db"])) as s:
+        sub = next(x for x in dbm.submissions_for(s, EXAM_ID) if x.sheet_index == sheet_index)
+        dbm.record_change(s, exam_id=EXAM_ID, entity="submission", entity_id=sub.id,
+                          field="student_id", old=sub.student_id, new=student, note="manual assignment")
+        sub.student_id = student
+        m = json.loads(sub.match_json)
+        m.update(student_id=student, method="manual", score=1.0)
+        sub.match_json = json.dumps(m)
+        s.add(sub)
+        s.commit()
+
+
+def matches(env: dict) -> list[tuple[int, str | None, str]]:
+    with Session(dbm.get_engine(env["db"])) as s:
+        return [(sub.sheet_index, sub.student_id, sub.match.method)
+                for sub in dbm.submissions_for(s, EXAM_ID)]
+
+
+def test_rerun_keeps_manual_assignment_with_identical_header(env):
+    first_run(env)
+    set_manual(env, 1, BOB)  # sheet 1 was auto-matched to Seo by name; a human says Bob
+
+    stats = do_rerun(env)
+    assert stats["matched"] == 3
+    assert matches(env) == [(0, KIM, "id_exact"), (1, BOB, "manual"), (2, ALICE, "id_exact")]
+
+    # the header reads differently now (whitespace aside): back to automatic matching
+    sheets = json.loads(json.dumps(SHEETS))
+    sheets[1]["name_text"] = "이서연"
+    changed = write_readings(env["tmp"] / "changed.json", "import-a", sheets)
+    do_rerun(env, changed)
+    assert matches(env) == [(0, KIM, "id_exact"), (1, SEO, "name_only"), (2, ALICE, "id_exact")]
+
+
+def test_rerun_manual_assignment_never_gives_one_student_two_sheets(env):
+    first_run(env)
+    set_manual(env, 1, KIM)  # Kim also has sheet 0 by exact ID
+    sheets = json.loads(json.dumps(SHEETS))
+    sheets[1]["name_text"] = "  이서인 "  # whitespace differences do not matter
+    readings = write_readings(env["tmp"] / "ws.json", "import-a", sheets)
+    do_rerun(env, readings)
+    got = matches(env)
+    assert (1, KIM, "manual") in got
+    students = [sid for _, sid, _ in got if sid]
+    assert len(students) == len(set(students))
+
+
+def test_replace_does_not_leak_accepted_marker_to_new_answer(env):
+    first_run(env)
+    with Session(dbm.get_engine(env["db"])) as s:
+        old_ids = sorted(a.id for a in s.exec(select(dbm.Answer)))
+        dbm.record_change(s, exam_id=EXAM_ID, entity="answer", entity_id=old_ids[-1],
+                          field="accepted", old=False, new=True, note="accepted")
+        s.commit()
+
+    res = run_cli(env, "--replace")
+    assert res.exit_code == 0, res.output
+    with Session(dbm.get_engine(env["db"])) as s:
+        new_ids = sorted(a.id for a in s.exec(select(dbm.Answer)))
+        assert set(new_ids) & set(old_ids)  # SQLite reused the ids: the case that used to leak
+        accepted = dbm.accepted_answers(s, EXAM_ID)
+        assert not any(accepted.get(i) for i in new_ids)
+
+
+def test_rerun_leaves_old_images_untouched(env):
+    first_run(env)
+    with Session(dbm.get_engine(env["db"])) as s:
+        old_paths = [p["path"] for sub in dbm.submissions_for(s, EXAM_ID)
+                     for p in json.loads(sub.pages_json)]
+    old_bytes = {p: Path(p).read_bytes() for p in old_paths}
+
+    do_rerun(env, pdf=write_pdf(env["tmp"] / "rescan.pdf", flip=set()))
+    for p, b in old_bytes.items():
+        assert Path(p).read_bytes() == b
+    with Session(dbm.get_engine(env["db"])) as s:
+        new_paths = [p["path"] for sub in dbm.submissions_for(s, EXAM_ID)
+                     for p in json.loads(sub.pages_json)]
+    assert len(new_paths) == 3 and all(Path(p).is_file() for p in new_paths)
+    assert not set(new_paths) & set(old_paths)
+    assert len({Path(p).parent.parent for p in new_paths + old_paths}) == 2
+
+
+def test_rerun_failure_leaves_db_unchanged(env):
+    first_run(env)
+    make_corrections(env)
+    before = full_state(env["db"])
+    partial = write_readings(env["tmp"] / "partial.json", "import-a", indices=[0, 1])
+    other_pdf = write_pdf(env["tmp"] / "rescan.pdf")
+    with pytest.raises(LookupError, match="no reading for sheet_index 2"):
+        do_rerun(env, partial, pdf=other_pdf)
+    assert full_state(env["db"]) == before
+
+
+def test_rerun_errors_for_unknown_exam_or_missing_pdf(env):
+    first_run(env)
+    with pytest.raises(LookupError, match="not in"):
+        rerun(db_path=env["db"], exam_id="no-such-exam", readers=[f"import:{env['readings']}"],
+              work_dir=env["work"])
+    with pytest.raises(FileNotFoundError) as e:
+        do_rerun(env, pdf=env["tmp"] / "missing.pdf")
+    assert e.value.filename == str(env["tmp"] / "missing.pdf")
+    env["pdf"].unlink()  # the recorded PDF is gone too
+    with pytest.raises(FileNotFoundError):
+        do_rerun(env)
+
+
+def test_rerun_reports_progress(env):
+    first_run(env)
+    calls: list[tuple[str, int, int]] = []
+    other = write_readings(env["tmp"] / "readings-b.json", "import-b")
+    rerun(db_path=env["db"], exam_id=EXAM_ID, work_dir=env["work"],
+          readers=[f"import:{env['readings']}", f"import:{other}"],
+          progress=lambda phase, done, total: calls.append((phase, done, total)))
+    phases = [c[0] for c in calls]
+    assert phases == sorted(phases, key=["ingest", "read", "save"].index)  # in phase order
+    by = {ph: [(d, t) for p, d, t in calls if p == ph] for ph in ("ingest", "read", "save")}
+    assert by["ingest"][0] == (0, 3) and by["ingest"][-1] == (3, 3)
+    assert by["read"] == [(i, 6) for i in range(7)]  # 3 sheets x 2 readers, one call per sheet
+    assert by["save"][0] == (0, 3) and by["save"][-1] == (3, 3)
+
+
+def test_rerun_progress_errors_are_ignored(env):
+    first_run(env)
+
+    def boom(*_):
+        raise RuntimeError("display broke")
+    assert do_rerun(env, progress=boom)["sheets"] == 3
+
+
+def test_rerun_failure_while_saving_rolls_back(env, monkeypatch):
+    first_run(env)
+    make_corrections(env)
+    before = full_state(env["db"])
+    import autograde.pipeline as pl
+
+    def broken(*_a, **_k):
+        raise RuntimeError("disk full")
+    monkeypatch.setattr(pl, "_carry", broken)
+    with pytest.raises(RuntimeError, match="disk full"):
+        do_rerun(env, pdf=write_pdf(env["tmp"] / "rescan.pdf"))
+    assert full_state(env["db"]) == before
+    monkeypatch.undo()
+    assert do_rerun(env)["carried"] == 3  # and the DB is not left locked

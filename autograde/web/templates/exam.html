@@ -1,13 +1,16 @@
 {% extends "base.html" %}
 {% import "_ui.html" as ui %}
+{% import "_jobctl.html" as jc %}
 {% block title %}{{ exam.title }} | Auto-grade{% endblock %}
 {% block page %}exam{% endblock %}
+{% block before_main %}{{ jc.panel(exam, job) }}{% endblock %}
 {% block content %}
 <div class="page-head">
   <h1>{{ exam.title }}</h1>
+  {{ jc.buttons(job) }}
 </div>
 <div class="overview">
-  <div>{% include "_examsummary.html" %}</div>
+  <div>{% include "_examsummary.html" %}{{ jc.pdfline(job) }}</div>
   <figure class="hist-fig big">{{ st.hist }}<figcaption>Score distribution, {{ st.sheets }} sheets{% if st.median is not none %}, median {{ st.median|pts }}{% endif %}</figcaption></figure>
 </div>
 

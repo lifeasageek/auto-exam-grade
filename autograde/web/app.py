@@ -16,6 +16,7 @@ import json
 import re
 import statistics
 from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -27,6 +28,8 @@ from fastapi.templating import Jinja2Templates
 from markupsafe import Markup, escape
 from PIL import Image, ImageDraw
 from sqlmodel import Session, select
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 from autograde import db as dbm
 from autograde import grading, ingest
@@ -34,6 +37,7 @@ from autograde.db import Answer, ChangeLog, Exam, Student, Submission
 from autograde.models import FLAGS, AnswerReading, ExamSpec, PageImage, QuestionSpec
 
 from .auth import install as install_auth
+from .jobs import JobBusy, JobRunner
 
 HERE = Path(__file__).parent
 EPS = 1e-9
@@ -55,6 +59,7 @@ FLAG_LABEL = {
     "missing": "not found on the sheet",
     "other_language": "answered in another language: possible translation",
     "typo": "small misspelling, counted correct",
+    "reread_changed": "reading changed after re-read; previous correction not carried over",
     # student-match problems (sheet level)
     "unmatched": "no matching student",
     "low_score": "unclear match to student",
@@ -63,6 +68,15 @@ FLAG_LABEL = {
     "duplicate": "two sheets for one student",
 }
 MATCH_FLAGS = ("low_score", "id_name_conflict", "duplicate", "not_best_match")
+# Answer flags set outside the grader (by a re-read). A bulk regrade (key change,
+# "Regrade all") recomputes flags from the readings, so these are carried over
+# and keep the answer in "needs check" until a person acts on it.
+STICKY_FLAGS = ("reread_changed",)
+# flags offered in the review filter: the grader's vocabulary plus the sticky ones
+UI_FLAGS = [*FLAGS, *(f for f in STICKY_FLAGS if f not in FLAGS)]
+
+MAX_UPLOAD = 200 * 1024 * 1024  # bytes
+PDF_MAGIC = b"%PDF-"
 
 
 # ------------------------------------------------------------------ helpers
@@ -499,10 +513,17 @@ def _grade(a: Answer, q: QuestionSpec, nmd: int):
 _GRADE_FIELDS = ("final_text", "points", "status", "flags_json", "max_points")
 
 
-def _regrade(s: Session, exam_id: str, a: Answer, q: QuestionSpec, nmd: int, note: str) -> bool:
-    """Regrade one answer via db.apply_grade (which keeps human overrides); log what changed."""
+def _regrade(s: Session, exam_id: str, a: Answer, q: QuestionSpec, nmd: int, note: str,
+             sticky: bool = False) -> bool:
+    """Regrade one answer via db.apply_grade (which keeps human overrides); log what changed.
+
+    sticky=True (bulk regrades) keeps STICKY_FLAGS and their "review" status."""
     before = {f: getattr(a, f) for f in _GRADE_FIELDS}
+    keep = [f for f in a.flags if f in STICKY_FLAGS] if sticky else []
     dbm.apply_grade(a, _grade(a, q, nmd))
+    if keep and not a.points_overridden:
+        a.flags_json = json.dumps([*a.flags, *(f for f in keep if f not in a.flags)])
+        a.status = "review"
     changed = False
     for f in _GRADE_FIELDS:
         if getattr(a, f) != before[f]:
@@ -519,8 +540,131 @@ def regrade_question(s: Session, exam: Exam, spec: ExamSpec, qid: str, note: str
     if not sub_ids:
         return 0, 0
     answers = s.exec(select(Answer).where(Answer.submission_id.in_(sub_ids), Answer.question == qid)).all()
-    changed = sum(_regrade(s, exam.id, a, q, spec.near_miss_distance, note) for a in answers)
+    changed = sum(_regrade(s, exam.id, a, q, spec.near_miss_distance, note, sticky=True) for a in answers)
     return len(answers), changed
+
+
+def regrade_exam(s: Session, exam: Exam, note: str = "regrade all") -> tuple[int, int]:
+    """Regrade every question from the stored readings against the current key (keeps manual scores)."""
+    spec = exam.spec
+    n = changed = 0
+    for qid in dict.fromkeys(q.id for q in spec.questions):
+        a, c = regrade_question(s, exam, spec, qid, note=note)
+        n += a
+        changed += c
+    return n, changed
+
+
+# ------------------------------------------------------------------ source PDF and re-read
+
+def _utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+
+
+def _local(dt: datetime | None) -> str:
+    return dt.astimezone().strftime("%Y-%m-%d %H:%M %Z").strip() if dt else ""
+
+
+def pdf_status(s: Session, exam: Exam, subs: list[Submission]) -> dict[str, Any]:
+    """The exam's PDF and whether it changed since the sheets were last read.
+
+    "Last read" is the newest of: exam creation, the last finished re-read job in
+    the ChangeLog, and the newest page image (re-written by every ingest)."""
+    path = exam.pdf_path or ""
+    p = Path(path) if path else None
+    mtime = None
+    if p is not None:
+        try:
+            if p.is_file():
+                mtime = datetime.fromtimestamp(p.stat().st_mtime, timezone.utc)
+        except OSError:
+            pass
+    seen: list[datetime] = [_utc(exam.created_at)] if exam.created_at else []
+    ts = s.exec(select(ChangeLog.ts).where(
+        ChangeLog.exam_id == exam.id, ChangeLog.entity == "exam", ChangeLog.field == "reread_job",
+        ChangeLog.new == "done").order_by(ChangeLog.id.desc())).first()
+    if ts:
+        seen.append(_utc(ts))
+    for sub in subs:
+        for pg in pages_of(sub):
+            try:
+                seen.append(datetime.fromtimestamp(Path(pg.path).stat().st_mtime, timezone.utc))
+            except OSError:
+                pass
+    last = max(seen) if seen else None
+    return {"path": path, "name": p.name if p else "", "exists": mtime is not None,
+            "mtime": _local(mtime), "last_read": _local(last),
+            "changed": bool(mtime and last and mtime > last + timedelta(seconds=1))}
+
+
+def upload_dir(db_path: str | Path, exam_id: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", exam_id).lstrip(".") or "exam"
+    return Path(db_path).parent / "uploads" / safe
+
+
+async def save_pdf_upload(request: Request, dest_dir: Path) -> Path | None:
+    """Stream an optional multipart "pdf" file to dest_dir/<UTC timestamp>.pdf.
+
+    Returns None when no file was sent. Rejects non-PDFs (400) and files over
+    MAX_UPLOAD (413), aborting the transfer once the limit is passed. The client's
+    filename is never used."""
+    if not request.headers.get("content-type", "").startswith("multipart/form-data"):
+        return None
+    slack = 1024 * 1024  # multipart headers and boundaries
+    clen = request.headers.get("content-length", "")
+    if clen.isdigit() and int(clen) > MAX_UPLOAD + slack:
+        raise HTTPException(413, f"The PDF is larger than {MAX_UPLOAD // (1024 * 1024)} MB")
+
+    async def limited():
+        n = 0
+        async for chunk in request.stream():
+            n += len(chunk)
+            if n > MAX_UPLOAD + slack:
+                raise HTTPException(413, f"The PDF is larger than {MAX_UPLOAD // (1024 * 1024)} MB")
+            yield chunk
+
+    try:
+        form = await MultiPartParser(request.headers, limited(), max_files=1, max_fields=10).parse()
+    except MultiPartException as e:
+        raise HTTPException(400, f"Could not read the upload: {e.message}")
+    tmp: Path | None = None
+    try:
+        up = form.get("pdf")
+        if not isinstance(up, UploadFile):
+            return None
+        head = await up.read(len(PDF_MAGIC))
+        if not head and not up.filename:
+            return None  # empty file field: nothing chosen
+        if head != PDF_MAGIC:
+            raise HTTPException(400, "That file is not a PDF")
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        dest = dest_dir / f"{stamp}.pdf"
+        tmp = dest_dir / f".{stamp}.part"
+        size = len(head)
+        with open(tmp, "wb") as f:
+            f.write(head)
+            while chunk := await up.read(1024 * 1024):
+                size += len(chunk)
+                if size > MAX_UPLOAD:
+                    raise HTTPException(413, f"The PDF is larger than {MAX_UPLOAD // (1024 * 1024)} MB")
+                f.write(chunk)
+        tmp.replace(dest)
+        tmp = None
+        return dest
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+        await form.close()
+
+
+def describe_job_error(e: BaseException) -> str:
+    if isinstance(e, FileNotFoundError):
+        return f"PDF not found: {e.filename or e}"
+    if type(e) is LookupError:
+        return str(e) or "exam not found"
+    return f"{type(e).__name__}: {e}"
+
 
 
 def update_question(s: Session, exam: Exam, qid: str, *, answers: list[str] | None = None,
@@ -595,9 +739,12 @@ def create_app(db_path: str | Path) -> FastAPI:
     env.filters["pts"] = fmt_pts
     env.filters["md"] = render_md
     env.globals.update(STATUS_ICON=STATUS_ICON, STATUS_LABEL=STATUS_LABEL, FLAG_LABEL=FLAG_LABEL,
-                       FLAGS=FLAGS, choice_option=choice_option, matched_answer=matched_answer,
+                       FLAGS=UI_FLAGS, choice_option=choice_option, matched_answer=matched_answer,
                        typo_target=typo_target, typo_diff=typo_diff,
                        asset_v=int(max(f.stat().st_mtime for f in (HERE / "static").iterdir())))
+
+    jobs = JobRunner()
+    app.state.jobs = jobs
 
     def session() -> Session:
         return Session(engine, expire_on_commit=False)
@@ -630,6 +777,20 @@ def create_app(db_path: str | Path) -> FastAPI:
                 "kind": points_kind(a) if resolved or a.status != "review" else "review",
                 "text_overridden": a.text_overridden, "points_overridden": a.points_overridden}
 
+    def job_state(exam_id: str) -> dict:
+        """The exam's latest re-read job, or {"state": "idle"}; notes a job running for another exam."""
+        out = jobs.get(exam_id) or {"state": "idle"}
+        other = jobs.running()
+        if other and other["exam_id"] != exam_id:
+            out["busy_exam"] = other["exam_id"]
+        return out
+
+    def job_ctx(s: Session, exam: Exam, d: ExamData) -> dict:
+        """Template context for the regrade / re-read controls."""
+        base = f"/api/exam/{exam.id}"
+        return {"pdf": pdf_status(s, exam, d.subs), "state": job_state(exam.id), "max_mb": MAX_UPLOAD >> 20,
+                "urls": {"job": f"{base}/job", "regrade": f"{base}/regrade", "reread": f"{base}/reread"}}
+
     async def body(request: Request) -> dict:
         try:
             data = await request.json()
@@ -655,7 +816,8 @@ def create_app(db_path: str | Path) -> FastAPI:
             exam = get_exam(s, exam_id)
             d = ExamData(s, exam)
             st = exam_stats(d)
-        return page(request, "exam.html", exam=exam, spec=d.spec, st=st, tab="overview")
+            job = job_ctx(s, exam, d)
+        return page(request, "exam.html", exam=exam, spec=d.spec, st=st, job=job, tab="overview")
 
     def _pick(rows: list[dict], unmatched: list[dict], show: str) -> dict | None:
         pool = rows + unmatched
@@ -675,8 +837,9 @@ def create_app(db_path: str | Path) -> FastAPI:
                 if first is not None:
                     s, sid = (first["sub"].id, None) if first["unmatched"] else (None, first["ident"])
             sel = student_detail(d, sid=sid, sub_id=s) if (s is not None or sid) else None
+            job = job_ctx(ses, exam, d)
         return page(request, "students.html", exam=exam, spec=d.spec, d=d, rows=rows, unmatched=unmatched,
-                    counts=row_counts(rows, unmatched), sel=sel, show=show, tab="students")
+                    counts=row_counts(rows, unmatched), sel=sel, show=show, job=job, tab="students")
 
     @app.get("/exam/{exam_id}/ws")
     def workspace_fragment(exam_id: str, s: int | None = None, sid: str | None = None, sidebar: int = 0):
@@ -1087,6 +1250,85 @@ def create_app(db_path: str | Path) -> FastAPI:
                 s.add(a)
             s.commit()
             return {"ok": True, "rotation": pg["rotation"]}
+
+    # ---------------------------------------------------------- exam actions: regrade, re-read
+
+    def busy_detail(job: dict) -> str:
+        return f"A re-read of exam {job['exam_id']} is still running; try again when it finishes"
+
+    @app.post("/api/exam/{exam_id}/regrade")
+    def act_regrade(exam_id: str):
+        """Regrade every answer from the stored readings against the current key; manual scores stay."""
+        if jobs.is_running(exam_id):
+            raise HTTPException(409, "This exam is being re-read; regrade when it finishes")
+        with session() as s:
+            exam = get_exam(s, exam_id)
+            n, changed = regrade_exam(s, exam)
+            dbm.record_change(s, exam_id=exam_id, entity="exam", entity_id=exam_id, field="regrade",
+                              old="", new=f"{changed} of {n} answers changed",
+                              note="regrade all against the current key")
+            s.commit()
+        return {"ok": True, "regraded": n, "changed": changed}
+
+    @app.get("/api/exam/{exam_id}/job")
+    def job_status(exam_id: str):
+        with session() as s:
+            get_exam(s, exam_id)
+        return job_state(exam_id)
+
+    @app.post("/api/exam/{exam_id}/reread")
+    async def act_reread(exam_id: str, request: Request):
+        """Start a background re-read (OCR with Claude) of the exam's PDF, or of an uploaded
+        replacement (multipart field "pdf"). Poll GET /api/exam/{exam_id}/job for progress."""
+        with session() as s:
+            current_pdf = get_exam(s, exam_id).pdf_path or ""
+        running = jobs.running()
+        if running:  # refuse before receiving a large upload
+            raise HTTPException(409, busy_detail(running))
+        upload = await save_pdf_upload(request, upload_dir(db_path, exam_id))
+        if upload is None:
+            if not current_pdf:
+                raise HTTPException(400, "No PDF is recorded for this exam; choose a PDF file to upload")
+            if not Path(current_pdf).is_file():
+                raise HTTPException(400, f"The exam's PDF is missing ({current_pdf}); choose a PDF file to upload")
+        pdf_label = str(upload) if upload else current_pdf
+
+        def work(progress):
+            from autograde import pipeline  # imported late: the app must start without it
+            rerun = getattr(pipeline, "rerun", None)
+            if rerun is None:
+                raise RuntimeError("re-reading is not available: autograde.pipeline.rerun is missing")
+            return rerun(db_path=db_path, exam_id=exam_id, readers=list(pipeline.DEFAULT_READERS),
+                         work_dir=Path(db_path).parent / "runs", pdf=upload, progress=progress)
+
+        def log_job(new: str, note: str) -> None:
+            with session() as s:
+                dbm.record_change(s, exam_id=exam_id, entity="exam", entity_id=exam_id,
+                                  field="reread_job", old="running" if new != "running" else "",
+                                  new=new, note=note)
+                s.commit()
+
+        def on_start(job: dict) -> None:
+            log_job("running", f"re-read started: {pdf_label}" + (" (uploaded)" if upload else ""))
+
+        def on_end(job: dict) -> None:
+            if job["state"] == "done":
+                st = job["stats"] or {}
+                note = ", ".join(f"{k} {st[k]}" for k in
+                                 ("sheets", "matched", "unmatched", "review", "carried", "reopened", "dropped")
+                                 if k in st)
+                log_job("done", f"re-read finished: {note}" if note else "re-read finished")
+            else:
+                log_job("failed", f"re-read failed: {job['error']}")
+
+        try:
+            job = jobs.start(exam_id, work, pdf=pdf_label, on_start=on_start, on_end=on_end,
+                             describe_error=describe_job_error)
+        except JobBusy as e:
+            if upload:
+                upload.unlink(missing_ok=True)
+            raise HTTPException(409, busy_detail(e.job))
+        return {"ok": True, "job": job}
 
     return app
 
