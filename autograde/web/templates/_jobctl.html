@@ -1,4 +1,4 @@
-{# "Regrade all" and "Re-read PDF" (or, for an exam of a course, "Sync this date") controls.
+{# "Regrade all" and "Re-read PDF" controls (for an exam of a course, re-reading runs a course sync of that date).
    `job` comes from app.job_ctx: mode ("exam" | "course"), pdf, state, urls; course mode adds
    course, sess (SessionState), dates, error. #}
 
@@ -10,8 +10,8 @@
           {% if busy %}disabled{% endif %}><span aria-hidden="true">↻</span> Regrade all</button>
   {% if job.mode == 'course' %}
   <button type="button" class="btn{% if compact %} sm{% endif %}" data-job="reread" aria-haspopup="dialog"
-          title="Bring this date up to date with the course folder: changed PDF, answer-key.md, student-list.md"
-          {% if busy %}disabled{% endif %}>Sync this date…</button>
+          title="Read this date's PDF again with Claude, or replace it with a new scan (takes a few minutes)"
+          {% if busy %}disabled{% endif %}>Re-read PDF…</button>
   {% else %}
   <button type="button" class="btn{% if compact %} sm{% endif %}" data-job="reread" aria-haspopup="dialog"
           title="Read every sheet in the PDF again with Claude (takes a few minutes)"
@@ -19,8 +19,8 @@
   {% endif %}
   {% if job.pdf.changed %}<span class="pill pill-warn{% if compact %} sm{% endif %}" title="The PDF file was modified after the sheets were last read">{{ "PDF changed" if compact else "PDF changed since last read" }}</span>{% endif %}
   {% if job.mode == 'course' and job.sess %}
-    {% if job.sess.key_changed %}<span class="pill pill-warn{% if compact %} sm{% endif %}" title="answer-key.md changed for this date; Sync applies it">key changed</span>{% endif %}
-    {% if job.sess.roster_changed %}<span class="pill pill-warn{% if compact %} sm{% endif %}" title="student-list.md changed; Sync re-matches the sheets">students changed</span>{% endif %}
+    {% if job.sess.key_changed %}<a class="pill pill-warn{% if compact %} sm{% endif %}" href="/course/{{ job.course.id }}#date-{{ job.sess.session }}" title="answer-key.md changed for this date; apply it from the course page (a re-read applies it too)">key changed</a>{% endif %}
+    {% if job.sess.roster_changed %}<a class="pill pill-warn{% if compact %} sm{% endif %}" href="/course/{{ job.course.id }}#date-{{ job.sess.session }}" title="student-list.md changed; re-match the sheets from the course page (a re-read does it too)">students changed</a>{% endif %}
   {% endif %}
 </div>
 {%- endmacro %}
@@ -79,31 +79,31 @@
 {% if job.mode == 'course' %}
 {% set c = job.course %}{% set ss = job.sess %}
 <dialog id="reread-dialog" class="reread" aria-labelledby="reread-title">
-  <form id="reread-form">
-    <h2 id="reread-title">Sync {{ c.session }}</h2>
+  <form id="reread-form" data-modes>
+    <h2 id="reread-title">Re-read {{ c.session }}</h2>
     <dl class="pdfinfo">
       <dt>Course folder</dt><dd><code>{{ c.id }}/</code></dd>
       <dt>PDF{{ "s" if ss and ss.pdfs|length != 1 else "" }}</dt>
-      <dd>{% if ss and ss.pdfs %}{{ pdflist(ss.pdfs) }}{% else %}none for this date{% endif %}</dd>
+      <dd>{% if ss and ss.pdfs %}{{ pdflist(ss.pdfs) }}{% else %}none in <code>pdf/</code> for this date{% endif %}</dd>
       <dt>Last synced</dt><dd class="num">{{ ss.last_synced|iso if ss and ss.last_synced else "—" }}</dd>
     </dl>
     {% if job.pdf.changed %}<p><span class="pill pill-warn">PDF changed since last read</span></p>{% endif %}
-    <label class="field"><span>Upload a PDF for {{ c.session }} (optional, up to {{ job.max_mb }} MB)</span>
-      <input type="file" name="pdf" accept=".pdf,application/pdf"></label>
     <fieldset class="radios">
-      <legend class="sr">What to do with the uploaded PDF</legend>
-      <label><input type="radio" name="replace" value="1" checked> Replace this date's PDF</label>
-      <label><input type="radio" name="replace" value="0"> Add it as another PDF for this date</label>
+      <legend class="sr">What to read</legend>
+      <label><input type="radio" name="mode" value="again" checked> Re-read the same PDF again</label>
+      <label><input type="radio" name="mode" value="replace"> Replace this date's PDF with a new file</label>
+      <label><input type="radio" name="mode" value="add"> Add a new file as another PDF for this date</label>
     </fieldset>
+    <label class="field" data-file-field><span>PDF file for {{ c.session }} (up to {{ job.max_mb }} MB; saved into <code>{{ c.id }}/pdf/</code>)</span>
+      <input type="file" name="pdf" accept=".pdf,application/pdf" disabled></label>
     <div class="warnbox">
-      <p><b>Sync brings {{ c.session }} up to date with the course folder.</b></p>
-      <p>A changed PDF is read again with Claude (a few minutes). Changes to answer-key.md and student-list.md are applied.
-        Your corrections are kept unless the reading of that answer changed; those go back to “Needs check”.</p>
+      <p><b>Every sheet of {{ c.session }} is read again with Claude (a few minutes).</b> Pending answer-key.md / student-list.md changes for this date are applied too.</p>
+      <p>Your corrections are kept where the new reading of that answer is the same; answers whose reading changed go back to “Needs check”.</p>
     </div>
     <p class="dialog-error t-bad" role="alert" hidden></p>
     <div class="dialog-actions">
       <button type="button" class="btn" data-close>Cancel</button>
-      <button type="submit" class="btn btn-primary">Start sync</button>
+      <button type="submit" class="btn btn-primary">Start re-read</button>
     </div>
   </form>
 </dialog>

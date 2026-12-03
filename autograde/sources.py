@@ -481,18 +481,21 @@ def _session_state(s: Session, c: _Course, sess: str, spec: ExamSpec, files: lis
     st.title, st.kind = exam.title, exam.kind
     st.sources = _recorded_sources(src)
     st.pdf_changed = _pdf_changed(s, exam, src, mapped)
-    try:
-        espec = exam.spec
-        st.key_edited = _qdump(espec.questions) != _qdump(spec.questions)
-        st.needs_reread = _needs_reread(s, exam)
-    except ValueError as e:
-        c.errors.append(f"{exam_id}: stored key unreadable: {e}")
+    base = None
     if src is not None and src.key_json:
         try:
             base = ExamSpec.model_validate_json(src.key_json)
             st.key_changed = _qdump(base.questions) != _qdump(spec.questions)
         except ValueError:
             st.key_changed = True
+    try:
+        espec = exam.spec
+        # "edited here" = the dashboard key differs from the file as of the last sync, so a
+        # pending answer-key.md change shows as key_changed only
+        st.key_edited = _qdump(espec.questions) != _qdump((base or spec).questions)
+        st.needs_reread = _needs_reread(s, exam)
+    except ValueError as e:
+        c.errors.append(f"{exam_id}: stored key unreadable: {e}")
     if c.roster is not None:
         st.roster_changed = _student_map(s, exam_id) != _roster_map(c.roster)
     subs = dbm.submissions_for(s, exam_id)
@@ -882,7 +885,8 @@ def _src_row(s: Session, c: _Course, sess: str, exam_id: str) -> dbm.ExamSource:
 
 
 def _sync_session(engine, db_path: str | Path, c: _Course, sess: str, mapped: list[PdfFile],
-                  readers: list[str], work_dir: str | Path, progress: Progress | None, r: dict) -> None:
+                  readers: list[str], work_dir: str | Path, progress: Progress | None, r: dict,
+                  force_reread: bool = False) -> None:
     exam_id = exam_id_for(c.course_id, sess)
     file_spec = c.specs[sess]
     names = ", ".join(f.name for f in sorted(mapped, key=lambda f: f.name))
@@ -994,8 +998,10 @@ def _sync_session(engine, db_path: str | Path, c: _Course, sess: str, mapped: li
         have_sources = bool(_recorded_sources(src))
         old_sha = _path_sha(s, exam.pdf_path)
         s.commit()
-    if changed or reread:
-        pdf = _exam_pdf(work_dir, exam_id, mapped) if changed else None
+    if changed or reread or force_reread:
+        # forced with an unchanged folder: read the folder's PDFs (the same bytes as last
+        # time) when there are any, else the exam's recorded PDF
+        pdf = _exam_pdf(work_dir, exam_id, mapped) if (changed or (force_reread and mapped)) else None
         stats = pipeline.rerun(db_path=db_path, exam_id=exam_id, readers=list(readers),
                                work_dir=work_dir, pdf=pdf, progress=prog)
         r["stats"].update(stats)
@@ -1006,7 +1012,8 @@ def _sync_session(engine, db_path: str | Path, c: _Course, sess: str, mapped: li
                 src.read_sha = _sha256_file(pdf)
             src.last_synced = _now()
             s.add(src)
-            why = f"PDF changed ({names})" if changed else "questions changed in the answer key"
+            why = (f"PDF changed ({names})" if changed else "questions changed in the answer key" if reread
+                   else f"re-read requested ({names or 'recorded PDF'})")
             act(s, "rerun", f"{why}: {stats['sheets']} sheets, corrections {stats['carried']} carried, "
                             f"{stats['reopened']} reopened, {stats['dropped']} dropped")
             s.commit()
@@ -1025,8 +1032,12 @@ def _sync_session(engine, db_path: str | Path, c: _Course, sess: str, mapped: li
 
 def sync(db_path: str | Path, root: str | Path, course_id: str, *, sessions: list[str] | None = None,
          readers=DEFAULT_READERS, work_dir: str | Path, progress: Progress | None = None,
-         detect: bool = True) -> dict:
+         detect: bool = True, force_reread: bool = False) -> dict:
     """Bring the DB in line with a course folder; see the module docstring.
+
+    force_reread=True also reads the PDFs of graded target sessions again when nothing
+    changed (pipeline.rerun: corrections are carried over unless an answer's reading
+    changes). Sessions not graded yet are graded as usual.
 
     Returns {"course", "sessions": {session: {"actions": [...], "stats": {...}, "error"}},
     "detected": {pdf name: {"session", "score"}}, "errors": [...]}. An error in one session
@@ -1072,7 +1083,7 @@ def sync(db_path: str | Path, root: str | Path, course_id: str, *, sessions: lis
         r = report["sessions"][sess] = {"actions": [], "stats": {}, "error": None}
         try:
             _sync_session(engine, db_path, c, sess, [f for f in files if f.session == sess],
-                          readers, work_dir, progress, r)
+                          readers, work_dir, progress, r, force_reread=force_reread)
         except Exception as e:
             log.exception("sync of %s %s failed", course_id, sess)
             r["error"] = f"{type(e).__name__}: {e}"

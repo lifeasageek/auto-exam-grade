@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% import "_jobctl.html" as jc %}
-{% block title %}{{ course_id }} | Auto-grade{% endblock %}
+{% block title %}{% if ctab == "students" %}Students | {% endif %}{{ course_id }} | Auto-grade{% endblock %}
 {% block page %}course{% endblock %}
 {% block before_main %}{{ jc.bar() }}{% endblock %}
 {% block content %}

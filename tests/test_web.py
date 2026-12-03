@@ -745,6 +745,7 @@ class FakeSources:
     def __init__(self, root: Path):
         self.root = root
         self.calls: list[tuple] = []
+        self.forced: list[bool] = []  # force_reread of each sync call
         self.gate = threading.Event()
         self.error: BaseException | None = None
         self.sync_result = {"sessions": {D1: {"actions": ["reread"], "stats": {"carried": 2, "reopened": 1},
@@ -819,8 +820,9 @@ class FakeSources:
         return {"SCAN0003.PDF": (D4, 0.91), "SCAN0004.PDF": (None, 0.1)}
 
     def sync(self, db_path, root, course_id, *, sessions=None, readers=None, work_dir=None, progress=None,
-             detect=True):
+             detect=True, force_reread=False):
         self.calls.append(("sync", sessions, detect, Path(work_dir)))
+        self.forced.append(force_reread)
         progress(f"{D1}: read", 4, 9)
         assert self.gate.wait(10)
         if self.error:
@@ -1087,13 +1089,30 @@ def test_exam_breadcrumb_and_date_switcher_keep_student(course):
 def test_course_exam_reread_runs_a_sync_of_that_date(course, fake_rerun, tmp_path):
     client, engine, fake = course
     html = client.get(f"/exam/{EID}").text
-    assert "Sync this date…" in html and "Re-read PDF" not in html and f"Sync {D1}" in html
-    assert "quiz-2026-11-17.pdf" in html and "Replace this date's PDF" in html
+    assert "Re-read PDF…" in html and "Sync this date" not in html and f"Re-read {D1}" in html
+    dialog = html.split('id="reread-dialog"')[1].split("</dialog>")[0]
+    assert "quiz-2026-11-17.pdf" in dialog and "Replace this date's PDF with a new file" in dialog
+    assert 'name="mode" value="again" checked' in dialog and "Re-read the same PDF again" in dialog
+    assert "corrections are kept where the new reading of that answer is the same" in dialog
     fake.gate.set()
     r = client.post(f"/api/exam/{EID}/reread")
     assert r.status_code == 200 and r.json()["job"]["kind"] == "sync" and r.json()["job"]["sessions"] == [D1]
+    assert r.json()["force"] is False
     assert _wait_course_job(client, "done")["state"] == "done"
-    assert fake.calls[-1][:3] == ("sync", [D1], False) and not fake_rerun["calls"]
+    assert fake.calls[-1][:3] == ("sync", [D1], False) and not fake_rerun["calls"] and fake.forced[-1] is False
+    # "Re-read the same PDF again": a sync of that date that re-reads even an unchanged PDF
+    r = client.post(f"/api/exam/{EID}/reread", data={"force": "1"})
+    assert r.status_code == 200 and r.json()["force"] is True and r.json()["saved"] is None
+    job = r.json()["job"]
+    assert job["force"] is True and job["sessions"] == [D1] and job["label"].startswith("a re-read of")
+    assert _wait_course_job(client, "done")["force"] is True
+    assert fake.calls[-1][:3] == ("sync", [D1], False) and fake.forced[-1] is True and not fake_rerun["calls"]
+    # the course page's upload does not force
+    r = client.post(f"/api/course/{COURSE}/upload", files={"pdf": ("z.pdf", PDF_BYTES, "application/pdf")},
+                    data={"session": D1, "sync": "1", "force": "1"})
+    assert r.status_code == 200 and r.json()["force"] is False
+    _wait_course_job(client, "done")
+    assert fake.forced[-1] is False
     r = client.post(f"/api/exam/{EID}/reread", files={"pdf": ("x.pdf", PDF_BYTES, "application/pdf")},
                     data={"replace": "0"})
     assert r.status_code == 200 and r.json()["saved"]
@@ -1145,9 +1164,244 @@ def test_course_endpoints_require_login(tmp_path, monkeypatch):
     client = TestClient(create_app(db_path, input_root=tmp_path / "input"))
     assert client.get(f"/course/{COURSE}", follow_redirects=False).status_code in (303, 307, 401)
     assert client.get(f"/course/{COURSE}/body").status_code == 401
+    assert client.get(f"/course/{COURSE}/students", follow_redirects=False).status_code in (303, 307, 401)
+    r = client.get(f"/course/{COURSE}/export.csv", follow_redirects=False)
+    assert r.status_code in (303, 307, 401) and "student_id" not in r.text
     assert client.get(f"/api/course/{COURSE}/job").status_code == 401
     for path in ("sync", "detect", "assign"):
         assert client.post(f"/api/course/{COURSE}/{path}", json={}).status_code == 401, path
     r = client.post(f"/api/course/{COURSE}/upload", files={"pdf": ("a.pdf", PDF_BYTES, "application/pdf")})
     assert r.status_code == 401
     assert not fake.calls and not list((tmp_path / "input" / COURSE / "pdf").iterdir())
+
+
+# ------------------------------------------------------------------ contextual sync buttons (course page)
+
+def _row(html, day):
+    return html.split(f'id="date-{day}"')[1].split("</tr>")[0]
+
+
+def _sync_btn(row):
+    if "data-course-sync" not in row:
+        return None
+    b = row.split("data-course-sync")[1].split("</button>")[0]
+    return b.split("</span>")[-1].strip(), b.split('title="')[1].split('"')[0]
+
+
+def test_course_rows_name_what_their_sync_will_do(course):
+    client, engine, fake = course
+    html = client.get(f"/course/{COURSE}").text
+    label, title = _sync_btn(_row(html, D1))  # PDF changed
+    assert label == "Re-read PDF" and "read the PDF again with Claude" in title and title.startswith(f"Sync {D1}:")
+    label, title = _sync_btn(_row(html, D2))  # key + roster changed, questions changed
+    assert label == "Sync: re-read + apply key + re-match"
+    assert "read the PDF again" in title and "answer-key.md change" in title and "student-list.md" in title
+    assert _sync_btn(_row(html, D3))[0] == "Grade"  # mapped PDF, not graded
+    assert _sync_btn(_row(html, D4)) is None and "Open" not in _row(html, D4)  # no PDF: nothing to do
+    assert "Sync this date" not in html
+
+    s1, s2 = fake.state.sessions[0], fake.state.sessions[1]
+    s1.pdf_changed = False
+    s2.needs_reread = s2.roster_changed = False
+    html = client.get(f"/course/{COURSE}").text
+    d1 = _row(html, D1)
+    assert _sync_btn(d1) is None and f'href="/exam/{EID}/students"' in d1  # up to date: just Open
+    assert _sync_btn(_row(html, D2))[0] == "Apply key change"
+    s2.key_changed, s2.roster_changed = False, True
+    assert _sync_btn(_row(client.get(f"/course/{COURSE}").text, D2))[0] == "Re-match students"
+    s2.roster_changed, s2.needs_reread = False, True
+    assert _sync_btn(_row(client.get(f"/course/{COURSE}").text, D2))[0] == "Re-read PDF"
+
+
+def test_sync_all_disabled_when_nothing_is_pending(course):
+    client, engine, fake = course
+    head = lambda html: html.split('class="jobctl course-actions"')[1].split("</div>")[0]  # noqa: E731
+    btn = head(client.get(f"/course/{COURSE}").text).split('data-course-sync=""')[1].split(">")[0]
+    assert "disabled" not in btn and "data-uptodate" not in btn
+    s1, s2, s3 = fake.state.sessions[:3]
+    s1.pdf_changed = s2.key_changed = s2.roster_changed = s2.needs_reread = False
+    fake.state.roster_changed = False
+    s3.pdfs = []
+    # undated PDFs still need a sync (it finds their dates)
+    html = client.get(f"/course/{COURSE}").text
+    assert "Everything is up to date" not in html and "disabled" not in head(html).split('data-course-sync=""')[1].split(">")[0]
+    fake.state.unassigned = []
+    html = client.get(f"/course/{COURSE}").text
+    h = head(html)
+    btn = h.split('data-course-sync=""')[1].split(">")[0]
+    assert "Everything is up to date" in h and "data-uptodate" in btn and "disabled" in btn
+    assert "Changes in the folder wait for a sync" not in html and "data-course-sync=\"2026" not in html
+    assert "Every date with a PDF is graded and up to date" in html
+
+
+# ------------------------------------------------------------------ course gradebook (Students tab)
+
+def _add_sheet(s, exam_id, idx, sid, points, *, review=(), typo=(), accepted=()):
+    """An invented sheet on exam_id with one answer per question (points per question)."""
+    spec = s.get(dbm.Exam, exam_id).spec
+    sub = dbm.Submission(exam_id=exam_id, sheet_index=idx, pages_json="[]", readings_json="[]", student_id=sid,
+                         match_json=json.dumps({"sheet_index": idx, "student_id": sid, "score": 1.0,
+                                                "method": "id_fuzzy+name" if sid else "unmatched",
+                                                "candidates": [], "flags": [] if sid else ["low_score"]}))
+    s.add(sub)
+    s.flush()
+    for q, p in zip(spec.questions, points):
+        a = dbm.Answer(submission_id=sub.id, question=q.id, final_text="x", points=p, max_points=q.points,
+                       status="review" if q.id in review else ("correct" if p >= q.points else "wrong"),
+                       flags_json=json.dumps(["typo"] if q.id in typo else []), readings_json="[]")
+        s.add(a)
+        s.flush()
+        if q.id in accepted:
+            dbm.record_change(s, exam_id=exam_id, entity="answer", entity_id=a.id, field="accepted",
+                              old=False, new=True, note="test")
+    return sub
+
+
+@pytest.fixture()
+def gradebook(course):
+    """Second date (EID2, max 6 points): three invented sheets, one unmatched sheet; one student
+    of the first date is not on the second date's list."""
+    client, engine, fake = course
+    R = demo.ROSTER
+    with _session(engine) as s:
+        _add_sheet(s, EID2, 0, R[0][0], [1, 1, 2, 1, 0])  # 5
+        _add_sheet(s, EID2, 1, R[1][0], [1, 0, 2, 0, 0], review=("2", "4"), accepted=("4",))  # 3, 1 open
+        _add_sheet(s, EID2, 2, R[2][0], [1, 1, 2, 1, 1], typo=("1",))  # 6, typo only
+        um = _add_sheet(s, EID2, 3, None, [1, 1, 0, 0, 0])
+        for st in s.exec(select(dbm.Student).where(dbm.Student.exam_id == EID2, dbm.Student.student_id == R[10][0])):
+            s.delete(st)
+        s.commit()
+        um_id = um.id
+    return client, engine, fake, um_id
+
+
+def _d1_expect(engine):
+    """Per student on the first date, from the workspace's own code: (score or None, checks)."""
+    from autograde.web.app import ExamData, student_row
+    with _session(engine) as s:
+        d = ExamData(s, s.get(dbm.Exam, EID))
+        return {st.student_id: (r["score"], r["checks"]) for st in d.students for r in [student_row(d, st)]}
+
+
+def _gb_row(html, sid):
+    return html.split(f'data-sid="{sid}"')[1].split("</tr>")[0]
+
+
+def _gb_cell(row, k):
+    return row.split(f'data-k="{k}"')[1].split("</td>")[0]
+
+
+def test_course_gradebook_rows_columns_totals(gradebook):
+    from autograde.web.app import fmt_pts
+    client, engine, fake, um_id = gradebook
+    R = demo.ROSTER
+    d1 = _d1_expect(engine)
+    r = client.get(f"/course/{COURSE}/students")
+    assert r.status_code == 200
+    html = r.text
+    tabs = html.split('class="subtabs"')[1].split("</nav>")[0]
+    assert f'href="/course/{COURSE}/students" aria-current="page"' in tabs and f'href="/course/{COURSE}"' in tabs
+    assert 'id="gradebook"' in html and 'class="grid sessions"' not in html  # the dates table is the other tab
+    head = html.split('class="gb-head"')[1].split("</tr>")[0]
+    # graded dates only (D3, D4 are not graded), key order, short labels, kind and max points
+    assert head.index(">11-17<") < head.index(">11-19<") and "11-24" not in head and "12-01" not in head
+    assert head.count("Quiz · 6") == 2
+    for k in ("name", "ident", "d0", "d1", "total", "max", "avg", "pct", "missing", "open"):
+        assert f'data-gb-sort="{k}"' in head, k
+    assert "Avg %" in head and "of taken" in head and "% of all" in head and "missing = 0" in head
+    # rows: the latest list in list order, then a student who has a sheet but left the list
+    body = html.split("<tbody>")[1].split("</tbody>")[0]
+    sids = [x.split('"')[0] for x in body.split('data-sid="')[1:]]
+    assert sids == [sid for sid, _ in R if sid != R[10][0]] + [R[10][0]]
+
+    a = _gb_row(html, R[0][0])
+    assert R[0][1] in a and f'href="/exam/{EID2}/students?sid={R[0][0]}"' in _gb_cell(a, "d1")
+    assert "<b>5</b>" in _gb_cell(a, "d1") and "/6" in _gb_cell(a, "d1") and 'data-v="5.0"' in a
+    assert f'href="/exam/{EID}/students?sid={R[0][0]}"' in _gb_cell(a, "d0")
+    s0, c0 = d1[R[0][0]]
+    assert f"<b>{fmt_pts(s0)}</b>" in _gb_cell(a, "d0")
+    assert f"<b>{fmt_pts(s0 + 5)}</b>" in _gb_cell(a, "total") and _gb_cell(a, "max").endswith(">12")
+    assert f"{(s0 + 5) / 12 * 100:.0f}%" in _gb_cell(a, "pct") and f"{(s0 + 5) / 12 * 100:.0f}%" in _gb_cell(a, "avg")
+    # open checks: the "?" badge on the cell, typo-only cells get nothing
+    b = _gb_row(html, R[1][0])
+    assert "count-check" in _gb_cell(b, "d1") and "gb-open" in b.split('data-k="d1"')[0][-60:]
+    assert f'data-k="open" data-v="{d1[R[1][0]][1] + 1}"' in b
+    c = _gb_row(html, R[2][0])
+    assert "count-check" not in _gb_cell(c, "d1") and "typo" not in _gb_cell(c, "d1") and "<b>6</b>" in _gb_cell(c, "d1")
+    # missing sheet on the second date: a dash that still opens the student there, counted 0 in % of all
+    d = _gb_row(html, R[3][0])
+    s3, _ = d1[R[3][0]]
+    assert "—" in _gb_cell(d, "d1") and f'href="/exam/{EID2}/students?sid={R[3][0]}"' in _gb_cell(d, "d1")
+    assert 'data-k="missing" data-v="1"' in d and f"{s3 / 6 * 100:.0f}%" in _gb_cell(d, "avg")
+    assert f"{s3 / 12 * 100:.0f}%" in _gb_cell(d, "pct")
+    # no sheet on either date
+    e = _gb_row(html, R[12][0])
+    assert d1[R[12][0]][0] is None and 'data-k="missing" data-v="2"' in e and 'data-k="total" data-v=""' in e
+    assert _gb_cell(e, "pct").count("0%") == 1 and 'data-k="avg" data-v=""' in e
+    # off the latest list: that date is left out (not missing, not in the max)
+    f = _gb_row(html, R[10][0])
+    assert "off list" in f and "gb-na" in f and 'data-k="missing" data-v="0"' in f and _gb_cell(f, "max").endswith(">6")
+    # class average / median per date (sheets with a student only)
+    stats = html.split('class="gb-stats"')[1].split("</tr>")[0]
+    assert "4.7" in stats and "/ 5<" in stats
+    scores = [v[0] for v in d1.values() if v[0] is not None]
+    import statistics as stx
+    assert fmt_pts(round(stx.fmean(scores), 1)) in stats
+    # sheets without a student, per date, linked to the sheet
+    um = html.split('id="gb-um-h"')[1]
+    assert f'href="/exam/{EID2}/students?s={um_id}"' in um and "11-17" in um and "11-19" in um
+    # filters and CSV link
+    assert 'data-gb-show="open"' in html and 'data-gb-show="missing"' in html and 'id="gb-search"' in html
+    assert f'href="/course/{COURSE}/export.csv"' in html
+    # in-place refresh keeps the tab
+    j = client.get(f"/course/{COURSE}/body?tab=students").json()
+    assert 'id="gradebook"' in j["html"] and "<html" not in j["html"]
+    data = json.loads(html.split('<script id="job-data" type="application/json">')[1].split("</script>")[0])
+    assert data["urls"]["body"] == f"/course/{COURSE}/body?tab=students"
+    assert 'id="gradebook"' not in client.get(f"/course/{COURSE}/body").json()["html"]
+
+
+def test_course_gradebook_csv(gradebook):
+    from autograde.web.app import fmt_pts
+    client, engine, fake, um_id = gradebook
+    R = demo.ROSTER
+    d1 = _d1_expect(engine)
+    r = client.get(f"/course/{COURSE}/export.csv")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/csv")
+    assert f'filename="{COURSE}_gradebook.csv"' in r.headers["content-disposition"]
+    assert r.content.startswith("﻿".encode("utf-8"))
+    rows = list(csv.reader(io.StringIO(r.content.decode("utf-8-sig"))))
+    assert rows[0] == ["student_id", "name", f"{D1} (quiz, max 6)", f"{D2} (quiz, max 6)", "total", "max_total",
+                       "avg_pct_taken", "pct_of_all_graded", "missing_sheets", "open_checks"]
+    by = {x[0]: x for x in rows[1:]}
+    assert len(rows) == 1 + 14 and rows[-1][0] == R[10][0]
+    s0, c0 = d1[R[0][0]]
+    assert by[R[0][0]] == [R[0][0], R[0][1], fmt_pts(s0), "5", fmt_pts(s0 + 5), "12",
+                           f"{(s0 + 5) / 12 * 100:.1f}", f"{(s0 + 5) / 12 * 100:.1f}", "0", str(c0)]
+    s3, c3 = d1[R[3][0]]
+    assert by[R[3][0]][2:] == [fmt_pts(s3), "", fmt_pts(s3), "12", f"{s3 / 6 * 100:.1f}", f"{s3 / 12 * 100:.1f}", "1", str(c3)]
+    assert by[R[12][0]][2:] == ["", "", "0", "12", "", "0.0", "2", "0"]
+    assert by[R[10][0]][3] == "" and by[R[10][0]][5] == "6"
+    assert by[R[1][0]][-1] == str(d1[R[1][0]][1] + 1)
+
+
+def test_course_gradebook_empty_and_single_pass(course, monkeypatch):
+    client, engine, fake = course
+    for x in fake.state.sessions:
+        x.graded = False
+    html = client.get(f"/course/{COURSE}/students").text
+    assert "No date of this class is graded yet" in html and 'id="gradebook"' not in html
+    for x in fake.state.sessions[:2]:
+        x.graded = True
+    # a fixed number of queries whatever the number of students and dates
+    from sqlalchemy import event
+    n = {"q": 0}
+
+    def count(*a, **k):
+        n["q"] += 1
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        assert client.get(f"/course/{COURSE}/export.csv").status_code == 200
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+    assert n["q"] <= 6, n

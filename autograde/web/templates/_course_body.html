@@ -1,4 +1,5 @@
-{# Course hub content; re-rendered in place by GET /course/{id}/body. Context: app.load_course #}
+{# Course hub content; re-rendered in place by GET /course/{id}/body[?tab=students].
+   Context: app.load_course (ctab "dates" | "students"; gb = app.course_gradebook) #}
 {% import "_jobctl.html" as jc %}
 {% set busy = job.state.state == 'running' or job.state.busy %}
 {% set sm = summary %}
@@ -18,9 +19,15 @@
   </div>
   {% if cs %}
   <div class="jobctl course-actions">
+    {% if sm.pending %}
     <button type="button" class="btn btn-primary" data-job="sync" data-course-sync=""
             title="Find the dates of new PDFs, grade new dates, re-read changed PDFs and apply answer-key.md / student-list.md changes"
             {% if busy %}disabled{% endif %}><span aria-hidden="true">⟳</span> Sync all</button>
+    {% else %}
+    <span class="uptodate muted sm"><span class="t-ok" aria-hidden="true">✓</span> Everything is up to date</span>
+    <button type="button" class="btn" data-job="sync" data-course-sync="" data-uptodate disabled
+            title="Everything is up to date: no new, changed or undated PDFs, and no answer-key.md / student-list.md changes"><span aria-hidden="true">⟳</span> Sync all</button>
+    {% endif %}
     {% if cs.unassigned %}
     <button type="button" class="btn" data-job="detect" data-course-detect
             title="Read two sheets of each undated PDF with Claude and match them to the answer key"
@@ -48,6 +55,13 @@
 {% endif %}
 
 {% if cs %}
+<nav class="subtabs" aria-label="Course sections">
+  <a href="/course/{{ course_id }}"{% if ctab != 'students' %} aria-current="page"{% endif %}>Dates <span class="count num">{{ sm.sessions }}</span></a>
+  <a href="/course/{{ course_id }}/students"{% if ctab == 'students' %} aria-current="page"{% endif %}>Students <span class="count num">{{ sm.roster }}</span></a>
+</nav>
+{% if ctab == 'students' %}
+{% include "_gradebook.html" %}
+{% else %}
 {% if sm.pending %}
 <div class="checkline pending">
   <p class="checkline-main"><span class="ico" aria-hidden="true">⟳</span><span>Changes in the folder wait for a sync</span></p>
@@ -61,7 +75,7 @@
 {% endif %}
 
 <p class="sourcebox sm"><b>The folder is the source.</b> Edit <code>{{ course_dir }}/answer-key.md</code> or <code>student-list.md</code>,
-  or drop scans into <code>pdf/</code>, then press <b>Sync all</b>. Corrections made in the dashboard are kept.</p>
+  or drop scans into <code>pdf/</code>, then press <b>Sync all</b> (or a date's button: it names what it will do). Corrections made in the dashboard are kept.</p>
 
 <table class="grid sessions">
   <thead><tr><th>Date</th><th>Kind</th><th class="r">Questions</th><th>PDF</th><th>Status</th><th><span class="sr">Actions</span></th></tr></thead>
@@ -106,7 +120,9 @@
     </div></td>
     <td class="sact">
       {% if x.graded and x.exam_id %}<a class="btn sm btn-open" href="/exam/{{ x.exam_id }}/students">Open</a>{% endif %}
-      {% if x.pdfs or x.graded %}<button type="button" class="btn sm" data-job="sync" data-course-sync="{{ x.session }}" {% if busy %}disabled{% endif %}>Sync this date</button>{% endif %}
+      {% set sb = sync_button(x) %}
+      {% if sb %}<button type="button" class="btn sm btn-sync" data-job="sync" data-course-sync="{{ x.session }}"
+              data-steps="{{ sb.steps }}" title="{{ sb.title }}" {% if busy %}disabled{% endif %}><span aria-hidden="true">⟳</span> {{ sb.label }}</button>{% endif %}
     </td>
   </tr>
   {% else %}
@@ -140,4 +156,5 @@
   </table>
 </section>
 {% endif %}
+{% endif %}{# ctab #}
 {% endif %}

@@ -533,12 +533,16 @@
     const plural = (k, one, many) => `${k} ${k === 1 ? one : (many || one + 's')}`;
     const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);
     const isBusy = () => Boolean(last && (last.state === 'running' || last.busy));
-    const setDisabled = (on) => $$('[data-job], select[data-assign], [data-assign-pdf]').forEach((b) => { b.disabled = on; });
+    // data-uptodate: "Sync all" with nothing to do stays disabled whatever the job state
+    const setDisabled = (on) => $$('[data-job], select[data-assign], [data-assign-pdf]').forEach((b) => {
+      b.disabled = on || b.hasAttribute('data-uptodate');
+    });
 
     function doneText(job) {
       if (job.kind === 'sync' || job.kind === 'detect') {
         const lines = (job.stats && job.stats.summary) || [];
-        return `${job.kind === 'sync' ? 'Sync finished' : 'Dates checked'}: ${lines.join(' · ') || 'nothing to do.'}`;
+        const what = job.kind === 'sync' ? (job.force ? 'Re-read finished' : 'Sync finished') : 'Dates checked';
+        return `${what}: ${lines.join(' · ') || 'nothing to do.'}`;
       }
       const s = job.stats || {};
       let t = `Re-read ${plural(num(s.sheets), 'sheet')}: ${plural(num(s.carried), 'correction')} kept, `
@@ -560,7 +564,7 @@
       if (job.kind === 'sync' || job.kind === 'detect') {
         const count = job.total ? ` (${job.done}/${job.total})` : '';
         const what = job.kind === 'sync'
-          ? `Syncing ${job.course}${job.sessions && job.sessions.length ? ` (${job.sessions.join(', ')})` : ''}`
+          ? `${job.force ? 'Re-reading' : 'Syncing'} ${job.course}${job.sessions && job.sessions.length ? ` (${job.sessions.join(', ')})` : ''}`
           : `Finding the dates of the PDFs in ${job.course}`;
         return `${what}: ${coursePhaseText(job)}${count}. This can take a few minutes.`;
       }
@@ -611,7 +615,7 @@
           bar.classList.add('jb-done');
           if (sawRunning && !onCourse) { reload.href = reloadUrl(); reload.hidden = false; }
         } else {
-          const what = { sync: 'Sync', detect: 'Finding the dates' }[job.kind] || 'Re-read';
+          const what = { sync: job.force ? 'Re-read' : 'Sync', detect: 'Finding the dates' }[job.kind] || 'Re-read';
           msg.textContent = `${what} failed: ${job.error || 'unknown error'}`;
           bar.classList.add('jb-failed');
         }
@@ -630,6 +634,7 @@
         box.innerHTML = j.html;
         if (j.state) last = j.state;
         setDisabled(isBusy());
+        document.dispatchEvent(new CustomEvent('ag:body')); // e.g. the gradebook re-applies its sort
       } catch (err) {
         showFlash(err.message, 'bad');
       }
@@ -716,15 +721,29 @@
       return false;
     }
 
+    // course exams: "again" re-reads the same PDF (force); "replace" / "add" upload a file
+    const modes = form && 'modes' in form.dataset;
+    const syncMode = () => {
+      if (!modes) return;
+      const again = form.elements.mode.value === 'again';
+      form.elements.pdf.disabled = again;
+      $('[data-file-field]', form).classList.toggle('is-off', again);
+    };
     if (form) {
+      if (modes) $$('input[name=mode]', form).forEach((r) => r.addEventListener('change', syncMode));
       form.addEventListener('submit', async (e) => {
         e.preventDefault();
         const submit = $('button[type=submit]', form);
-        const file = form.elements.pdf.files[0];
+        const mode = modes ? form.elements.mode.value : '';
+        const file = mode === 'again' ? null : form.elements.pdf.files[0];
         const fd = new FormData();
+        if (modes && mode !== 'again' && !file) { errEl.textContent = 'Choose a PDF file.'; errEl.hidden = false; return; }
         if (tooBig(file, errEl)) return;
         if (file) fd.append('pdf', file);
-        if (form.elements.replace) fd.append('replace', form.elements.replace.value);
+        if (modes) {
+          if (mode === 'again') fd.append('force', '1');
+          else fd.append('replace', mode === 'replace' ? '1' : '0');
+        } else if (form.elements.replace) fd.append('replace', form.elements.replace.value);
         errEl.hidden = true;
         const label = submit.textContent;
         submit.textContent = file ? 'Uploading…' : 'Starting…';
@@ -732,7 +751,7 @@
         try {
           const r = await request(J.urls.reread, { method: 'POST', body: fd });
           dialog.close();
-          started(r.job, J.mode === 'course' ? (r.saved ? `Saved ${r.saved}; sync started` : 'Sync started') : 'Re-read started');
+          started(r.job, J.mode === 'course' && r.saved ? `Saved ${r.saved}; re-read started` : 'Re-read started');
         } catch (err) {
           errEl.textContent = err.message;
           errEl.hidden = false;
@@ -800,10 +819,12 @@
       } else if (kind === 'reread' && dialog) {
         errEl.hidden = true;
         form.reset();
+        syncMode();
         dialog.showModal();
       } else if (kind === 'sync') {
         const day = b.dataset.courseSync;
-        courseAction(b, J.urls.sync, day ? { sessions: [day] } : {}, day ? `Sync of ${day} started` : 'Sync started');
+        const what = day ? `${b.textContent.trim().replace(/^⟳\s*/, '')} (${day})` : 'Sync';
+        courseAction(b, J.urls.sync, day ? { sessions: [day] } : {}, `${what} started`);
       } else if (kind === 'detect') {
         courseAction(b, J.urls.detect, {}, 'Finding the dates of the PDFs');
       } else if (kind === 'upload' && upDialog) {
@@ -841,4 +862,108 @@
   const dateSel = $('#date-select');
   if (dateSel) dateSel.addEventListener('change', () => { location.href = dateUrl(dateSel.value); });
   initJobs();
+
+  // ---------------------------------------------------------------- course gradebook (Students tab)
+  // Sorting, search and the open/missing filter run here; their state is kept in the URL hash
+  // (#sort=total&dir=desc&q=kim&show=open) so a reload keeps it. The table may be re-rendered in
+  // place after a sync (event "ag:body"): everything is looked up again on each apply.
+  function initGradebook() {
+    const coll = new Intl.Collator('ko', { numeric: true, sensitivity: 'base' });
+    const st = { sort: '', dir: 'asc', q: '', show: '' };
+    const fromHash = () => {
+      const p = new URLSearchParams(location.hash.slice(1));
+      st.sort = p.get('sort') || '';
+      st.dir = p.get('dir') === 'desc' ? 'desc' : 'asc';
+      st.q = p.get('q') || '';
+      st.show = ['open', 'missing'].includes(p.get('show')) ? p.get('show') : '';
+    };
+    const toHash = () => {
+      const p = new URLSearchParams();
+      if (st.sort) { p.set('sort', st.sort); p.set('dir', st.dir); }
+      if (st.q) p.set('q', st.q);
+      if (st.show) p.set('show', st.show);
+      const h = p.toString();
+      history.replaceState(history.state, '', location.pathname + location.search + (h ? '#' + h : ''));
+    };
+    const val = (row, k) => {
+      const el = row.querySelector(`[data-k="${k}"]`);
+      return el ? el.dataset.v : '';
+    };
+
+    function apply() {
+      const table = $('#gradebook');
+      if (!table) return;
+      const body = table.tBodies[0];
+      const rows = $$('tr.gb-row', body);
+      // sort: empty values (no sheet) always last; ties keep the list order
+      const btn = st.sort ? $(`[data-gb-sort="${st.sort}"]`, table) : null;
+      const numeric = btn && 'gbNum' in btn.dataset;
+      const sign = st.dir === 'desc' ? -1 : 1;
+      rows.sort((a, b) => {
+        if (btn) {
+          const va = val(a, st.sort);
+          const vb = val(b, st.sort);
+          if (va === '' && vb !== '') return 1;
+          if (vb === '' && va !== '') return -1;
+          if (va !== '' && vb !== '') {
+            const c = numeric ? parseFloat(va) - parseFloat(vb) : coll.compare(va, vb);
+            if (c) return sign * c;
+          }
+        }
+        return parseInt(a.dataset.i, 10) - parseInt(b.dataset.i, 10);
+      });
+      rows.forEach((r) => body.appendChild(r));
+      $$('th[aria-sort]', table).forEach((th) => th.removeAttribute('aria-sort'));
+      $$('[data-gb-sort]', table).forEach((b) => { b.dataset.dir = b === btn ? st.dir : ''; });
+      if (btn) btn.closest('th').setAttribute('aria-sort', st.dir === 'desc' ? 'descending' : 'ascending');
+      // filter
+      const q = st.q.trim().toLowerCase();
+      let n = 0;
+      rows.forEach((r) => {
+        const ok = (!q || r.dataset.search.includes(q))
+          && (st.show !== 'open' || parseInt(r.dataset.open, 10) > 0)
+          && (st.show !== 'missing' || parseInt(r.dataset.missing, 10) > 0);
+        r.hidden = !ok;
+        n += ok ? 1 : 0;
+      });
+      const search = $('#gb-search');
+      if (search && search.value !== st.q) search.value = st.q;
+      $$('[data-gb-show]').forEach((c) => c.setAttribute('aria-pressed', String(c.dataset.gbShow === st.show)));
+      const count = $('#gb-count');
+      if (count) count.textContent = n === rows.length ? `${n} students` : `${n} of ${rows.length} students`;
+      const none = $('#gb-none');
+      if (none) none.hidden = n > 0 || !rows.length;
+    }
+
+    document.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-gb-sort]');
+      if (b) {
+        const k = b.dataset.gbSort;
+        if (st.sort === k) st.dir = st.dir === 'asc' ? 'desc' : 'asc';
+        else { st.sort = k; st.dir = 'gbNum' in b.dataset ? 'desc' : 'asc'; } // scores: high first
+        toHash();
+        apply();
+        return;
+      }
+      const c = e.target.closest('[data-gb-show]');
+      if (c) { st.show = c.dataset.gbShow; toHash(); apply(); }
+    });
+    document.addEventListener('input', (e) => {
+      if (e.target.id !== 'gb-search') return;
+      st.q = e.target.value;
+      toHash();
+      apply();
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.code === 'Slash' && !e.isComposing && !(e.target.matches && e.target.matches('input, textarea, select'))) {
+        const s = $('#gb-search');
+        if (s) { s.focus(); s.select(); e.preventDefault(); }
+      }
+    });
+    window.addEventListener('hashchange', () => { fromHash(); apply(); });
+    document.addEventListener('ag:body', apply);
+    fromHash();
+    apply();
+  }
+  if (page === 'course') initGradebook();
 })();

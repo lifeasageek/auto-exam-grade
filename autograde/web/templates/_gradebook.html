@@ -1,0 +1,93 @@
+{# Course Students tab: gradebook. Context: gb = app.course_gradebook, course_id.
+   Sorting, search and filters run in app.js (initGradebook); their state lives in the URL hash. #}
+{% macro pct(v) -%}{% if v is none %}<span class="muted">—</span>{% else %}{{ "%.0f"|format(v) }}%{% endif %}{%- endmacro %}
+{% macro mm(mean, median, percent=false) -%}
+{% if mean is none %}<span class="muted">—</span>
+{% elif percent %}{{ "%.0f"|format(mean) }}%<span class="muted"> / {{ "%.0f"|format(median) }}%</span>
+{% else %}{{ mean|round(1)|pts }}<span class="muted"> / {{ median|round(1)|pts }}</span>{% endif %}
+{%- endmacro %}
+{% if not gb or not gb.cols %}
+<p class="empty">No date of this class is graded yet. Grades appear here once a date's PDF is synced.</p>
+{% else %}
+<div class="gb-tools">
+  <input type="search" id="gb-search" placeholder="Name or ID" aria-label="Search students by name or ID" autocomplete="off" lang="ko">
+  <div class="chips" role="group" aria-label="Show">
+    <button type="button" class="chip" data-gb-show="" aria-pressed="true">All <span class="num">{{ gb.rows|length }}</span></button>
+    <button type="button" class="chip chip-check" data-gb-show="open" aria-pressed="false"><span aria-hidden="true">?</span> Open checks <span class="num">{{ gb.n_open }}</span></button>
+    <button type="button" class="chip" data-gb-show="missing" aria-pressed="false"><span aria-hidden="true">—</span> Missing sheets <span class="num">{{ gb.n_missing }}</span></button>
+  </div>
+  <span class="gb-count muted sm" id="gb-count" aria-live="polite"></span>
+  <a class="btn sm gb-csv" href="/course/{{ course_id }}/export.csv" download>Download CSV</a>
+</div>
+<p class="hint gb-hint">Click a score to open that student on that date. <span class="count-check gb-q">?</span> answers still to check,
+  <b>—</b> no sheet. <b>Avg % (taken)</b>: points ÷ max over the dates the student has a sheet.
+  <b>% of all</b>: over every graded date, a missing sheet counts as 0.</p>
+<div class="gb-wrap">
+<table class="grid gradebook" id="gradebook">
+  <thead>
+    <tr class="gb-head">
+      <th class="gb-name" scope="col"><button type="button" data-gb-sort="name">Name</button><span class="gb-sep" aria-hidden="true">·</span><button type="button" data-gb-sort="ident">ID</button></th>
+      {% for c in gb.cols %}
+      <th class="r gb-date" scope="col" title="{{ c.session }}{% if c.title %} · {{ c.title }}{% endif %}"><button type="button" data-gb-sort="d{{ c.i }}" data-gb-num>{{ c.label }}</button><span class="gb-sub">{{ c.kind }} · {{ c.max|pts }}</span></th>
+      {% endfor %}
+      <th class="r gb-agg gb-first-agg" scope="col"><button type="button" data-gb-sort="total" data-gb-num>Total</button><span class="gb-sub">points</span></th>
+      <th class="r gb-agg" scope="col" title="Max points over the graded dates (dates the student was not on the list for are left out)"><button type="button" data-gb-sort="max" data-gb-num>Max</button><span class="gb-sub">graded</span></th>
+      <th class="r gb-agg" scope="col" title="Points ÷ max over the dates this student has a sheet"><button type="button" data-gb-sort="avg" data-gb-num>Avg %</button><span class="gb-sub">of taken</span></th>
+      <th class="r gb-agg" scope="col" title="Points ÷ max over every graded date; a missing sheet counts as 0"><button type="button" data-gb-sort="pct" data-gb-num>% of all</button><span class="gb-sub">missing = 0</span></th>
+      <th class="r gb-agg" scope="col"><button type="button" data-gb-sort="missing" data-gb-num>Missing</button><span class="gb-sub">sheets</span></th>
+      <th class="r gb-agg" scope="col" title="Answers still to check plus student-match problems"><button type="button" data-gb-sort="open" data-gb-num>Checks</button><span class="gb-sub">open</span></th>
+    </tr>
+    <tr class="gb-stats">
+      <th scope="row" class="gb-name">Class avg <span class="muted">/ median</span></th>
+      {% for c in gb.cols %}<td class="r num" title="{{ c.n }} sheet{{ '' if c.n == 1 else 's' }} with a student">{{ mm(c.mean, c.median) }}</td>{% endfor %}
+      <td class="r num gb-first-agg">{{ mm(gb.stats.total[0], gb.stats.total[1]) }}</td>
+      <td></td>
+      <td class="r num">{{ mm(gb.stats.avg_taken[0], gb.stats.avg_taken[1], true) }}</td>
+      <td class="r num">{{ mm(gb.stats.pct_all[0], gb.stats.pct_all[1], true) }}</td>
+      <td></td><td></td>
+    </tr>
+  </thead>
+  <tbody>
+  {% for r in gb.rows %}
+    <tr class="gb-row{% if r.checks %} gb-has-open{% endif %}" data-i="{{ r.i }}" data-sid="{{ r.sid }}"
+        data-search="{{ (r.name ~ ' ' ~ r.sid)|lower }}" data-open="{{ r.checks }}" data-missing="{{ r.missing }}">
+      <th scope="row" class="gb-name" data-k="name" data-v="{{ r.name }}"><span class="gb-who"><span class="gb-n">{{ r.name }}</span>{% if r.off_list %} <span class="pill pill-warn sm" title="Not on the latest student list">off list</span>{% endif %}</span>
+        <span class="gb-id num muted" data-k="ident" data-v="{{ r.sid }}">{{ r.sid }}</span></th>
+      {% for x in r.cells %}{% set c = gb.cols[loop.index0] %}
+      {% if x.state == 'sheet' %}
+      <td class="r gb-cell{% if x.checks %} gb-open{% endif %}" data-k="d{{ loop.index0 }}" data-v="{{ x.points }}"><a href="/exam/{{ x.exam_id }}/students?sid={{ r.sid|urlencode }}"
+          title="{{ r.name }} · {{ c.session }}: {{ x.points|pts }} of {{ x.max|pts }}{% if x.checks %}; {{ x.checks }} to check{% endif %}{% if x.sheets > 1 %}; {{ x.sheets }} sheets{% endif %}">{% if x.checks %}<span class="count-check" aria-label="{{ x.checks }} to check">?{% if x.checks > 1 %} {{ x.checks }}{% endif %}</span>{% endif %}<span class="num"><b>{{ x.points|pts }}</b><span class="muted">/{{ x.max|pts }}</span></span></a></td>
+      {% elif x.state == 'missing' %}
+      <td class="r gb-cell gb-missing" data-k="d{{ loop.index0 }}" data-v=""><a href="/exam/{{ x.exam_id }}/students?sid={{ r.sid|urlencode }}" title="{{ r.name }} · {{ c.session }}: no sheet">—</a></td>
+      {% else %}
+      <td class="r gb-cell gb-na" data-k="d{{ loop.index0 }}" data-v="" title="Not on the student list for {{ c.session }}"><span class="muted">·</span></td>
+      {% endif %}
+      {% endfor %}
+      <td class="r num gb-first-agg" data-k="total" data-v="{{ r.total if r.taken else '' }}"><b>{{ r.total|pts if r.taken else "—" }}</b></td>
+      <td class="r num muted" data-k="max" data-v="{{ r.max_all }}">{{ r.max_all|pts }}</td>
+      <td class="r num" data-k="avg" data-v="{{ r.avg_taken if r.avg_taken is not none else '' }}">{{ pct(r.avg_taken) }}</td>
+      <td class="r num" data-k="pct" data-v="{{ r.pct_all if r.pct_all is not none else '' }}">{{ pct(r.pct_all) }}</td>
+      <td class="r num{% if r.missing %} t-warn{% endif %}" data-k="missing" data-v="{{ r.missing }}">{{ r.missing if r.missing else "" }}</td>
+      <td class="r num" data-k="open" data-v="{{ r.checks }}">{% if r.checks %}<span class="count-check"><span aria-hidden="true">?</span> {{ r.checks }}</span>{% endif %}</td>
+    </tr>
+  {% else %}
+    <tr><td colspan="{{ gb.cols|length + 7 }}" class="muted">No students on the list.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+</div>
+<p class="gb-none muted" id="gb-none" hidden>No student matches.</p>
+{% if gb.unmatched %}
+<section class="gb-unmatched" aria-labelledby="gb-um-h">
+  <h2 id="gb-um-h"><span class="t-bad" aria-hidden="true">!</span> Sheets with no student</h2>
+  <p class="hint">Not counted above. Open a sheet to assign it to a student.</p>
+  <ul>
+  {% for u in gb.unmatched %}
+    <li><b class="num">{{ u.col.label }}</b>
+      {% for sh in u.sheets %}<a href="/exam/{{ u.col.exam_id }}/students?s={{ sh.id }}">Sheet {{ sh.sheet }}</a>
+        <span class="muted num">{{ sh.points|pts }}/{{ u.col.max|pts }}</span>{% if sh.open %} <span class="count-check sm">? {{ sh.open }}</span>{% endif %}{% if not loop.last %}<span class="muted">,</span> {% endif %}{% endfor %}</li>
+  {% endfor %}
+  </ul>
+</section>
+{% endif %}
+{% endif %}

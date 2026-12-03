@@ -391,6 +391,55 @@ def test_sync_runs_then_rereads_replaced_pdf_keeping_corrections(env):
     assert state(env, A).pdf_changed is False
 
 
+def test_force_reread_rereads_unchanged_pdf_keeping_corrections(env):
+    write_pdf(env["pdf"] / "2031-03-04.pdf", 3, "a")
+    write_pdf(env["pdf"] / "2031-03-11.pdf", 2, "b")
+    do_sync(env, sessions=[A])
+    set_points(env, EXAM_A, 2, "2", 0.5)  # Seo's "cash": half a point by hand
+    set_points(env, EXAM_A, 2, "1", 1.0)  # Seo's "gadget": full marks by hand
+    assert do_sync(env, sessions=[A])["sessions"][A]["actions"] == []  # nothing changed: nothing to do
+
+    # forced: the same PDF is read again; corrections whose reading did not change are kept
+    r = do_sync(env, sessions=[A], force_reread=True)["sessions"][A]
+    assert r["actions"] == ["rerun"] and r["error"] is None
+    assert (r["stats"]["sheets"], r["stats"]["carried"], r["stats"]["reopened"]) == (3, 2, 0)
+    with db(env) as s:
+        assert answer(s, EXAM_A, 2, "2").points == 0.5 and answer(s, EXAM_A, 2, "1").points == 1.0
+        note = s.exec(select(dbm.ChangeLog.note).where(dbm.ChangeLog.exam_id == EXAM_A,
+                                                       dbm.ChangeLog.field == "sync",
+                                                       dbm.ChangeLog.new == "rerun")).all()[-1]
+        assert note.startswith("re-read requested (2031-03-04.pdf)")
+        assert json.loads(s.get(dbm.ExamSource, EXAM_A).sources_json)[0]["name"] == "2031-03-04.pdf"
+    st = state(env, A)
+    assert (st.pdf_changed, st.needs_reread, st.sheets) == (False, False, 3)
+
+    # a reader that now reads Seo's Q1 differently: that correction is reopened, the other kept
+    sheets = json.loads(json.dumps(SHEETS_A))
+    sheets[2]["answers"][0]["text"] = "gadgets"
+    other = write_readings(env["tmp"] / "ra2.json", sheets)
+    r = do_sync(env, other, sessions=[A], force_reread=True)["sessions"][A]
+    assert r["actions"] == ["rerun"] and (r["stats"]["carried"], r["stats"]["reopened"]) == (1, 1)
+    with db(env) as s:
+        a1 = answer(s, EXAM_A, 2, "1")
+        assert a1.status == "review" and "reread_changed" in a1.flags and not a1.points_overridden
+        assert answer(s, EXAM_A, 2, "2").points == 0.5
+
+    # an ungraded session is graded as usual; other sessions are not touched
+    rep = do_sync(env, env["rb"], sessions=[B], force_reread=True)
+    assert list(rep["sessions"]) == [B] and rep["sessions"][B]["actions"] == ["run"]
+    assert do_sync(env, env["rb"], sessions=[B])["sessions"][B]["actions"] == []
+
+
+def test_force_reread_without_folder_pdf_uses_recorded_pdf(env):
+    """An exam whose PDF was removed from pdf/: forcing re-reads the exam's recorded copy."""
+    write_pdf(env["pdf"] / "2031-03-04.pdf", 3, "a")
+    do_sync(env, sessions=[A])
+    (env["pdf"] / "2031-03-04.pdf").unlink()
+    assert do_sync(env, sessions=[A])["sessions"][A]["actions"] == []
+    r = do_sync(env, sessions=[A], force_reread=True)["sessions"][A]
+    assert r["actions"] == ["rerun"] and r["error"] is None and r["stats"]["sheets"] == 3
+
+
 def test_preexisting_exam_with_identical_pdf_is_adopted(env):
     """An exam made before sync (plain `autograde run`): no sources recorded."""
     old = write_pdf(env["tmp"] / "elsewhere" / "quiz.pdf", 3, "a")
@@ -571,6 +620,14 @@ def test_course_state_flags(env):
     assert r["actions"] == ["key_merged", "regraded", "roster", "rerun"], r
     st = state(env, A)
     assert (st.pdf_changed, st.key_changed, st.key_edited, st.roster_changed) == (False, False, True, False)
+
+
+def test_file_key_change_alone_is_not_edited_here(env):
+    write_pdf(env["pdf"] / "2031-03-04.pdf", 3, "a")
+    do_sync(env, sessions=[A])
+    edit_key(env, "accept: `widgets`, `widget` (any case)", "accept: `widgets`, `widget`, `gadget` (any case)")
+    st = state(env, A)
+    assert (st.key_changed, st.key_edited) == (True, False)
 
 
 # ---------------------------------------------------------------- uploads, errors

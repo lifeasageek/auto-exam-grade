@@ -840,3 +840,83 @@ input.pts.current { border-color: var(--warn, #a86b00); box-shadow: 0 0 0 3px rg
 .act > span { white-space: nowrap; }
 .decide-tag { align-self: center; margin-right: 2px; }
 .decide-hint { margin: 10px 0 6px; font-size: 13px; color: var(--warn); display: flex; align-items: center; gap: 8px; }
+
+/* ---------------------------------------------------------------- course hub: tabs, contextual sync */
+.subtabs { display: flex; gap: 4px; margin: 0 0 14px; border-bottom: 1px solid var(--rule); }
+.subtabs a {
+  padding: 8px 14px 7px; margin-bottom: -1px; color: var(--pencil); text-decoration: none; font-weight: 600;
+  border-bottom: 3px solid transparent;
+}
+.subtabs a:hover { color: var(--ink); }
+.subtabs a[aria-current="page"] { color: var(--ink); border-bottom-color: var(--ink); }
+.subtabs .count { font-size: 12.5px; margin-left: 3px; }
+.uptodate { white-space: nowrap; }
+.btn-sync { color: var(--warn); border-color: #ecc983; background: var(--warn-tint); }
+.btn-sync:hover { border-color: var(--warn); }
+.reread .field.is-off { opacity: .5; }
+
+/* ---------------------------------------------------------------- course gradebook */
+.gb-tools { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; margin-bottom: 6px; }
+.gb-tools input[type="search"] { width: 15em; }
+.gb-tools .chips { align-self: auto; }
+.gb-tools .chip { padding: 4px 10px; min-height: 30px; font-size: 13px; }
+.gb-tools .gb-csv { margin-left: auto; }
+.gb-hint { margin: 0 0 8px; font-size: 12.5px; max-width: none; }
+.gb-hint .gb-q { font-size: 11.5px; padding: 0 6px; }
+.gb-wrap {
+  overflow-x: auto; background: var(--paper); border: 1px solid var(--rule); border-radius: var(--radius-m);
+  overscroll-behavior-x: contain;
+}
+table.grid.gradebook { border: 0; border-radius: 0; overflow: visible; width: 100%; }
+.gradebook th, .gradebook td { padding: 5px 8px; white-space: nowrap; vertical-align: middle; }
+.gradebook thead th { vertical-align: bottom; }
+.gradebook th button { display: block; font-weight: 700; color: var(--ink); }
+.gradebook th.r button { margin-left: auto; }
+.gradebook th[aria-sort] button::after { content: none; }
+.gradebook [data-gb-sort][data-dir="asc"]::after { content: " ▲"; font-size: 9px; }
+.gradebook [data-gb-sort][data-dir="desc"]::after { content: " ▼"; font-size: 9px; }
+.gradebook th.gb-name button { display: inline; }
+.gb-sep { margin: 0 6px; color: var(--pencil); }
+.gb-sub { display: block; font-size: 11px; font-weight: 600; color: var(--pencil); }
+.gradebook tr.gb-stats > * { background: #f7f9fb; font-size: 12.5px; font-weight: 600; color: var(--ink); border-bottom: 1px solid var(--rule); }
+.gradebook tr.gb-stats th { color: var(--pencil); }
+/* the student column stays put while the dates scroll */
+.gradebook .gb-name {
+  position: sticky; left: 0; z-index: 1; background: var(--paper);
+  box-shadow: inset -1px 0 0 var(--rule); text-align: left; min-width: 11em; max-width: 16em;
+}
+.gradebook thead .gb-name { background: #f7f9fb; z-index: 2; }
+.gradebook tbody tr:hover > * { background: #f5f8fc; }
+.gb-who { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.gb-n { font-weight: 700; overflow: hidden; text-overflow: ellipsis; }
+.gb-id { display: block; font-size: 12px; font-weight: 400; }
+.gradebook tbody th.gb-name { font-weight: 400; }
+.gb-cell { padding: 0 !important; }
+.gb-cell a, .gb-cell > span {
+  display: flex; align-items: center; justify-content: flex-end; gap: 5px;
+  padding: 6px 8px; min-height: 40px; color: var(--ink); text-decoration: none;
+}
+.gb-cell a:hover { background: var(--key-tint); }
+.gb-cell a:hover b { text-decoration: underline; }
+.gb-cell .count-check { font-size: 11.5px; padding: 0 6px; }
+.gradebook td.gb-open { background: #fffaf0; }
+.gradebook tbody tr:hover > td.gb-open { background: #fdf3df; }
+.gb-missing a { color: var(--pencil); }
+.gb-first-agg { border-left: 1px solid var(--rule); }
+.gradebook td .count-check { font-size: 12px; }
+.gb-none { margin: 10px 2px; }
+.gb-unmatched { margin-top: 22px; }
+.gb-unmatched h2 { margin: 0 0 2px; font-size: 15px; }
+.gb-unmatched .hint { margin: 0 0 6px; font-size: 12.5px; }
+.gb-unmatched ul { margin: 0; padding-left: 0; list-style: none; display: grid; gap: 4px; font-size: 13.5px; }
+.gb-unmatched li b { display: inline-block; min-width: 3.4em; }
+.count-check.sm { font-size: 11.5px; padding: 0 6px; }
+@media (max-width: 700px) {
+  table.grid.gradebook { display: table; overflow: visible; }
+  .gradebook .gb-name { min-width: 8.5em; max-width: 9.5em; }
+  .gradebook th, .gradebook td { padding: 4px 6px; }
+  .gb-tools input[type="search"] { flex: 1 1 100%; width: auto; }
+  .gb-tools .gb-csv { margin-left: 0; }
+  .subtabs a { flex: 1; text-align: center; }
+  .uptodate { flex-basis: 100%; }
+}

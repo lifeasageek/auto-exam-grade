@@ -446,6 +446,164 @@ def row_counts(rows: list[dict], unmatched: list[dict]) -> dict[str, int]:
             "missing": c.get("missing", 0), "typo": sum(1 for r in rows + unmatched if r["typos"])}
 
 
+# ------------------------------------------------------------------ course gradebook
+
+def _pct(num: float, den: float) -> float | None:
+    return 100.0 * num / den if den > EPS else None
+
+
+def course_gradebook(s: Session, sessions: list[Any]) -> dict[str, Any]:
+    """One row per student, one column per graded date of a course.
+
+    `sessions` are the course's SessionStates in answer-key order; graded ones become
+    columns. Rows: the students on the last graded date's list (in list order), then
+    anyone else with a sheet on some date. Everything is loaded with a handful of
+    queries over all the course's exams (no per-exam or per-cell queries).
+
+    A cell is "sheet" (points of the student's first sheet; checks = open answers plus
+    student-match problems, as in the students workspace), "missing" (on that date's
+    list, no sheet: counts as 0 in pct_all) or "na" (not on that date's list, no sheet:
+    not counted at all)."""
+    wanted = [x for x in sessions if getattr(x, "graded", False) and getattr(x, "exam_id", None)]
+    ids = [x.exam_id for x in wanted]
+    exams = {e.id: e for e in s.exec(select(Exam).where(Exam.id.in_(ids)))} if ids else {}
+    cols = []
+    for x in wanted:
+        e = exams.get(x.exam_id)
+        if e is None:
+            continue
+        try:
+            spec = e.spec
+            mx = sum(q.points for q in spec.questions)
+        except ValueError:
+            mx = 0.0
+        cols.append({"session": x.session, "label": short_date(x.session), "exam_id": e.id,
+                     "kind": (e.kind or getattr(x, "kind", "") or "").capitalize(),
+                     "title": e.title, "max": mx, "i": len(cols)})
+    ids = [c["exam_id"] for c in cols]
+    empty = {"cols": cols, "rows": [], "unmatched": [], "stats": {}, "n_open": 0, "n_missing": 0}
+    if not ids:
+        return empty
+
+    roster: dict[str, dict[str, str]] = {eid: {} for eid in ids}
+    for eid, sid, name in s.exec(select(Student.exam_id, Student.student_id, Student.name)
+                                 .where(Student.exam_id.in_(ids)).order_by(Student.id)):
+        roster[eid].setdefault(sid, name)
+    subs = list(s.exec(select(Submission.id, Submission.exam_id, Submission.student_id,
+                              Submission.sheet_index, Submission.match_json)
+                       .where(Submission.exam_id.in_(ids))
+                       .order_by(Submission.exam_id, Submission.sheet_index, Submission.id)))
+    accepted: dict[int, bool] = {}
+    for eid, new in s.exec(select(ChangeLog.entity_id, ChangeLog.new).where(
+            ChangeLog.exam_id.in_(ids), ChangeLog.entity == "answer", ChangeLog.field == "accepted")
+            .order_by(ChangeLog.id)):
+        try:
+            accepted[int(eid)] = new == "true"
+        except ValueError:
+            pass
+    points: dict[int, float] = defaultdict(float)
+    open_n: dict[int, int] = defaultdict(int)
+    for aid, sub_id, pts, status, p_ov, t_ov in s.exec(
+            select(Answer.id, Answer.submission_id, Answer.points, Answer.status,
+                   Answer.points_overridden, Answer.text_overridden)
+            .join(Submission, Submission.id == Answer.submission_id)
+            .where(Submission.exam_id.in_(ids))):
+        points[sub_id] += pts or 0.0
+        if status == "review" and not (p_ov or t_ov or accepted.get(aid)):
+            open_n[sub_id] += 1
+
+    by_student: dict[tuple[str, str], list] = defaultdict(list)  # (exam, sid) -> subs in sheet order
+    unmatched: dict[str, list] = defaultdict(list)
+    for sub in subs:
+        if sub.student_id:
+            by_student[(sub.exam_id, sub.student_id)].append(sub)
+        else:
+            unmatched[sub.exam_id].append(sub)
+
+    def match_issues(sub, n_subs: int) -> set[str]:
+        """As ExamData.match_issues (by flag name)."""
+        out = {"duplicate"} if n_subs > 1 else set()
+        try:
+            m = json.loads(sub.match_json or "{}") or {}
+        except ValueError:
+            m = {}
+        if m.get("method") != "manual":
+            out |= {f for f in MATCH_FLAGS if f in (m.get("flags") or [])}
+        return out
+
+    last = roster[ids[-1]]
+    order = list(last)
+    seen = set(order)
+    extra = sorted({sid for (_, sid) in by_student} - seen)
+    names: dict[str, str] = {}
+    for eid in ids:  # the latest list a student is on gives the name
+        names.update(roster[eid])
+
+    rows = []
+    for i, sid in enumerate(order + extra):
+        cells = []
+        total = max_all = max_taken = 0.0
+        missing = checks = taken = 0
+        for c in cols:
+            eid = c["exam_id"]
+            mine = by_student.get((eid, sid), [])
+            if mine:
+                sub = mine[0]
+                pts = points.get(sub.id, 0.0)
+                o = sum(open_n.get(x.id, 0) for x in mine)
+                ch = o + len(set().union(*(match_issues(x, len(mine)) for x in mine)))
+                cells.append({"state": "sheet", "exam_id": eid, "points": pts, "max": c["max"], "open": o,
+                              "checks": ch, "sheets": len(mine)})
+                total += pts
+                max_all += c["max"]
+                max_taken += c["max"]
+                checks += ch
+                taken += 1
+            elif sid in roster[eid]:
+                cells.append({"state": "missing", "exam_id": eid, "max": c["max"]})
+                max_all += c["max"]
+                missing += 1
+            else:
+                cells.append({"state": "na", "exam_id": eid, "max": c["max"]})
+        rows.append({"i": i, "sid": sid, "name": names.get(sid, "?"), "off_list": sid not in last,
+                     "cells": cells, "total": total, "max_all": max_all, "max_taken": max_taken,
+                     "taken": taken, "avg_taken": _pct(total, max_taken) if taken else None,
+                     "pct_all": _pct(total, max_all), "missing": missing, "checks": checks})
+
+    def mean_median(vals: list[float]) -> tuple[float | None, float | None]:
+        return (statistics.fmean(vals), statistics.median(vals)) if vals else (None, None)
+
+    for c in cols:
+        vals = [r["cells"][c["i"]]["points"] for r in rows if r["cells"][c["i"]]["state"] == "sheet"]
+        c["n"] = len(vals)
+        c["mean"], c["median"] = mean_median(vals)
+    stats = {}
+    for k in ("total", "avg_taken", "pct_all"):
+        vals = [r[k] for r in rows if r[k] is not None and (k != "total" or r["taken"])]
+        stats[k] = mean_median(vals)
+    um = [{"col": c, "sheets": [{"id": sub.id, "sheet": sub.sheet_index + 1, "points": points.get(sub.id, 0.0),
+                                 "open": open_n.get(sub.id, 0)} for sub in unmatched.get(c["exam_id"], [])]}
+          for c in cols if unmatched.get(c["exam_id"])]
+    return {"cols": cols, "rows": rows, "unmatched": um, "stats": stats,
+            "n_open": sum(1 for r in rows if r["checks"]), "n_missing": sum(1 for r in rows if r["missing"])}
+
+
+def gradebook_csv(gb: dict[str, Any]) -> bytes:
+    """The gradebook as CSV (UTF-8 with BOM, for Excel): the page's columns."""
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    pct = lambda v: "" if v is None else f"{v:.1f}"  # noqa: E731
+    w.writerow(["student_id", "name"]
+               + [f"{c['session']} ({c['kind'].lower() or 'quiz'}, max {fmt_pts(c['max'])})" for c in gb["cols"]]
+               + ["total", "max_total", "avg_pct_taken", "pct_of_all_graded", "missing_sheets", "open_checks"])
+    for r in gb["rows"]:
+        w.writerow([r["sid"], r["name"]]
+                   + [fmt_pts(x["points"]) if x["state"] == "sheet" else "" for x in r["cells"]]
+                   + [fmt_pts(r["total"]), fmt_pts(r["max_all"]), pct(r["avg_taken"]), pct(r["pct_all"]),
+                      r["missing"], r["checks"]])
+    return ("﻿" + buf.getvalue()).encode("utf-8")
+
+
 def answer_view(d: ExamData, a: Answer) -> dict[str, Any]:
     bounds = crop_bounds(a)
     band = None
@@ -617,7 +775,11 @@ async def receive_pdf_upload(request: Request, dest_dir: Path) -> tuple[Path | N
     Returns (path or None when no file was sent, the form's text fields). Rejects
     non-PDFs (400) and files over MAX_UPLOAD (413), aborting the transfer once the
     limit is passed. The client's filename is never used."""
-    if not request.headers.get("content-type", "").startswith("multipart/form-data"):
+    ctype = request.headers.get("content-type", "")
+    if ctype.startswith("application/x-www-form-urlencoded"):  # text fields only (e.g. force=1)
+        form = await request.form()
+        return None, {k: v for k, v in form.multi_items() if isinstance(v, str)}
+    if not ctype.startswith("multipart/form-data"):
         return None, {}
     slack = 1024 * 1024  # multipart headers and boundaries
     clen = request.headers.get("content-length", "")
@@ -704,6 +866,46 @@ def how_label(pdf: Any) -> str:
 
 def plural(n: int, one: str, many: str | None = None) -> str:
     return f"{n} {one if n == 1 else (many or one + 's')}"
+
+
+# What a sync of one date would do: key -> (button word, short word for a combined label,
+# the step in plain words for the tooltip). Listed in the order the button names them.
+SYNC_STEPS = {
+    "grade": ("Grade", "grade", "read the PDF with Claude and grade every sheet (a few minutes)"),
+    "reread": ("Re-read PDF", "re-read",
+               "read the PDF again with Claude (a few minutes); corrections are kept unless "
+               "the reading of that answer changed"),
+    "key": ("Apply key change", "apply key",
+            "apply the answer-key.md change for this date and regrade (re-read if questions were added or removed)"),
+    "roster": ("Re-match students", "re-match", "re-match the sheets to the changed student-list.md"),
+}
+
+
+def pending_steps(x: Any) -> list[str]:
+    """SYNC_STEPS keys a sync of this date would carry out; [] when it is up to date."""
+    if not getattr(x, "graded", False):
+        return ["grade"] if getattr(x, "pdfs", None) else []
+    out = []
+    if getattr(x, "pdf_changed", False) or getattr(x, "needs_reread", False):
+        out.append("reread")
+    if getattr(x, "key_changed", False):
+        out.append("key")
+    if getattr(x, "roster_changed", False):
+        out.append("roster")
+    return out
+
+
+def sync_button(x: Any) -> dict[str, str] | None:
+    """Label and tooltip of a date's sync button, or None when there is nothing to do."""
+    steps = pending_steps(x)
+    if not steps:
+        return None
+    if len(steps) == 1:
+        label = SYNC_STEPS[steps[0]][0]
+    else:
+        label = "Sync: " + " + ".join(SYNC_STEPS[k][1] for k in steps)
+    title = f"Sync {x.session}: " + "; ".join(SYNC_STEPS[k][2] for k in steps)
+    return {"label": label, "title": title, "steps": " ".join(steps)}
 
 
 def course_summary(state: Any) -> dict[str, Any]:
@@ -929,6 +1131,7 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
                        FLAGS=UI_FLAGS, choice_option=choice_option, matched_answer=matched_answer,
                        typo_target=typo_target, typo_diff=typo_diff, how_label=how_label,
                        short_date=short_date, plural=plural, points_kind=points_kind,
+                       sync_button=sync_button, pending_steps=pending_steps,
                        asset_v=int(max(f.stat().st_mtime for f in (HERE / "static").iterdir())))
 
     jobs = JobRunner()
@@ -1006,16 +1209,20 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
         r = jobs.running()
         return r if r and r.get("course") == cid else None
 
-    def load_course(cid: str) -> dict[str, Any]:
-        """Template context for the course page (and its in-place fragment)."""
+    def load_course(cid: str, ctab: str = "dates") -> dict[str, Any]:
+        """Template context for the course page (and its in-place fragment). ctab: "dates"
+        (the sessions table) or "students" (the gradebook)."""
         p = course_path(cid)
         missing = missing_files(p)
         ctx: dict[str, Any] = {"course_id": cid, "course_dir": p, "missing": missing, "cs": None,
-                               "error": None, "summary": None, "session_names": []}
+                               "error": None, "summary": None, "session_names": [], "ctab": ctab, "gb": None}
         if "answer-key.md" not in missing:
             try:
                 cs = course_state(cid)
                 ctx.update(cs=cs, summary=course_summary(cs), session_names=[x.session for x in cs.sessions])
+                if ctab == "students":
+                    with session() as s:
+                        ctx["gb"] = course_gradebook(s, cs.sessions)
             except HTTPException as e:
                 ctx["error"] = e.detail
             except Exception as e:  # noqa: BLE001 - show it on the page
@@ -1026,13 +1233,14 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
         ctx["job"] = {"key": key, "mode": "course", "course": cid, "state": job_state(key), "max_mb": MAX_UPLOAD >> 20,
                       "urls": {"job": f"{base}/job", "sync": f"{base}/sync", "upload": f"{base}/upload",
                                "assign": f"{base}/assign", "detect": f"{base}/detect",
-                               "body": f"/course/{cid}/body"}}
+                               "body": f"/course/{cid}/body" + ("?tab=students" if ctab == "students" else "")}}
         return ctx
 
-    def start_course_job(cid: str, kind: str, work, sessions: list[str] | None = None) -> dict:
-        label = {"sync": f"a sync of {cid}" + (f" ({', '.join(sessions)})" if sessions else ""),
+    def start_course_job(cid: str, kind: str, work, sessions: list[str] | None = None,
+                         force: bool = False) -> dict:
+        label = {"sync": f"{'a re-read' if force else 'a sync'} of {cid}" + (f" ({', '.join(sessions)})" if sessions else ""),
                  "detect": f"finding the dates of PDFs in {cid}"}[kind]
-        info = {"kind": kind, "course": cid, "label": label, "sessions": sessions or []}
+        info = {"kind": kind, "course": cid, "label": label, "sessions": sessions or [], "force": force}
         try:
             return jobs.start(course_job_key(cid), work, info=info, describe_error=describe_job_error)
         except JobBusy as e:
@@ -1041,17 +1249,19 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
     def jsonable(x: Any) -> Any:
         return json.loads(json.dumps(x, default=str))
 
-    def start_sync(cid: str, sessions: list[str] | None) -> dict:
+    def start_sync(cid: str, sessions: list[str] | None, force: bool = False) -> dict:
+        """A course sync job; force=True re-reads the dates' PDFs even when unchanged."""
         S = need_sources()
+        extra = {"force_reread": True} if force else {}
 
         def work(progress):
             res = S.sync(db_path, root, cid, sessions=sessions, work_dir=Path(db_path).parent / "runs",
-                         progress=progress, detect=sessions is None)
+                         progress=progress, detect=sessions is None, **extra)
             res = jsonable(res) if isinstance(res, dict) else {}
             res["summary"] = describe_sync(res)
             return res
 
-        return start_course_job(cid, "sync", work, sessions)
+        return start_course_job(cid, "sync", work, sessions, force=force)
 
     def session() -> Session:
         return Session(engine, expire_on_commit=False)
@@ -1165,11 +1375,27 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
         ctx = load_course(course_id)
         return page(request, "course.html", exam=None, tab=None, **ctx)
 
+    @app.get("/course/{course_id}/students", response_class=HTMLResponse)
+    def course_students(request: Request, course_id: str):
+        """The course's Students tab: a gradebook, one row per student, one column per graded date."""
+        ctx = load_course(course_id, "students")
+        return page(request, "course.html", exam=None, tab=None, **ctx)
+
     @app.get("/course/{course_id}/body")
-    def course_body(course_id: str):
+    def course_body(course_id: str, tab: str = "dates"):
         """The course page's main content, for in-place refreshes."""
-        ctx = load_course(course_id)
+        ctx = load_course(course_id, "students" if tab == "students" else "dates")
         return {"html": env.get_template("_course_body.html").render(ctx), "state": ctx["job"]["state"]}
+
+    @app.get("/course/{course_id}/export.csv")
+    def course_export_csv(course_id: str):
+        """The gradebook as CSV: one row per student, points per graded date, totals."""
+        cs = course_state(course_id)
+        with session() as s:
+            gb = course_gradebook(s, cs.sessions)
+        fname = re.sub(r"[^A-Za-z0-9._-]+", "_", course_id) + "_gradebook.csv"
+        return Response(gradebook_csv(gb), media_type="text/csv; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="{fname}"'})
 
     @app.get("/api/course/{course_id}/job")
     def course_job(course_id: str):
@@ -1237,9 +1463,9 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
         """Save an uploaded PDF into <course>/pdf/ and optionally start a sync.
 
         Fields: pdf (file), session (date or empty), replace ("1": replace that date's
-        PDFs), sync ("1": sync right after). With fixed_session (an exam page's "Sync this
-        date") the date is fixed, the file is optional, replace defaults to on and the
-        sync always runs."""
+        PDFs), sync ("1": sync right after). With fixed_session (an exam page's "Re-read
+        PDF") the date is fixed, the file is optional, replace defaults to on, the sync
+        always runs, and force ("1") re-reads the date's PDF even when it did not change."""
         cs = course_state(cid)
         S = need_sources()
         running = jobs.running()
@@ -1258,6 +1484,7 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
             if replace and sess is None:
                 raise HTTPException(400, "Choose the date whose PDF this replaces")
             do_sync = fixed_session is not None or fields.get("sync", "").strip().lower() in yes
+            force = fixed_session is not None and fields.get("force", "").strip().lower() in yes
             if upload is not None:
                 try:
                     saved = S.save_upload(root, cid, upload, session=sess, replace=replace, db_path=db_path)
@@ -1266,9 +1493,9 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
         finally:
             if upload is not None:
                 upload.unlink(missing_ok=True)
-        job = start_sync(cid, [sess] if sess else None) if do_sync else None
+        job = start_sync(cid, [sess] if sess else None, force=force) if do_sync else None
         return {"ok": True, "saved": Path(saved).name if saved else None, "session": sess,
-                "replace": replace, "job": job}
+                "replace": replace, "force": force, "job": job}
 
     @app.post("/api/course/{course_id}/upload")
     async def course_upload(course_id: str, request: Request):
@@ -1762,9 +1989,10 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
         """Start a background re-read (OCR with Claude) of the exam's PDF, or of an uploaded
         replacement (multipart field "pdf"). Poll GET /api/exam/{exam_id}/job for progress.
 
-        For an exam of a course this is "Sync this date": an uploaded PDF goes into the
-        course's pdf/ folder (field "replace": "1" replaces the date's PDFs, "0" adds one)
-        and a course sync of that date runs; poll GET /api/course/{id}/job."""
+        For an exam of a course an uploaded PDF goes into the course's pdf/ folder (field
+        "replace": "1" replaces the date's PDFs, "0" adds one) and a course sync of that
+        date runs; field "force": "1" (no file) re-reads the date's PDF even when nothing
+        changed. Poll GET /api/course/{id}/job."""
         with session() as s:
             current_pdf = get_exam(s, exam_id).pdf_path or ""
         cc = exam_course(exam_id)
