@@ -41,9 +41,8 @@ def run(*, db_path: str | Path, spec: ExamSpec, roster: list[RosterEntry], pdf: 
         existing = s.get(dbm.Exam, spec.id)
         if existing and not replace:
             raise ExamExists(f"exam {spec.id!r} already in {db_path}; pass replace=True to discard it")
-        if existing:
-            _delete_exam(s, spec.id)
-            s.commit()
+    # The old exam (if replacing) is deleted only after reading succeeded, in the
+    # same transaction that inserts the new results, so a failed run loses nothing.
 
     work = Path(work_dir) / spec.id
     log.info("ingest %s -> %s", pdf, work)
@@ -61,6 +60,9 @@ def run(*, db_path: str | Path, spec: ExamSpec, roster: list[RosterEntry], pdf: 
 
     stats = {"sheets": len(sheets), "matched": 0, "review": 0}
     with Session(engine) as s:
+        if s.get(dbm.Exam, spec.id):
+            _delete_exam(s, spec.id)
+            s.flush()
         s.add(dbm.Exam(id=spec.id, title=spec.title, kind=spec.kind,
                        spec_json=spec.model_dump_json(), pdf_path=str(pdf)))
         for st in roster:
