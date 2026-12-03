@@ -101,6 +101,14 @@
     run(el, el.dataset.body ? JSON.parse(el.dataset.body) : {});
   });
 
+  // "Set points" only lights up once the points differ from the current score
+  document.addEventListener('input', (e) => {
+    const inp = e.target.closest('form[data-post] input[name=points]');
+    if (!inp) return;
+    const btn = inp.form.querySelector('button[type=submit]');
+    if (btn) btn.disabled = inp.value === '' || Number(inp.value) === Number(inp.defaultValue);
+  });
+
   document.addEventListener('submit', (e) => {
     const form = e.target.closest('form[data-post]');
     if (!form) return;

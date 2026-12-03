@@ -454,7 +454,7 @@ def answer_view(d: ExamData, a: Answer) -> dict[str, Any]:
         band = {"top": (a.y_top - y0) / (y1 - y0) * 100, "height": (a.y_bottom - a.y_top) / (y1 - y0) * 100}
     return {"a": a, "q": d.qmap.get(a.question), "kind": d.kind(a), "open": d.is_open(a),
             "resolved": d.resolved(a), "reasons": d.reasons(a), "readers": answer_readings(a),
-            "band": band, "accept_kind": points_kind(a) if d.is_open(a) else None,
+            "band": band, "accept_kind": points_kind(a) if d.is_open(a) else None, "verdict": points_kind(a),
             "typo_target": typo_target(a)}
 
 
@@ -928,7 +928,7 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
     env.globals.update(STATUS_ICON=STATUS_ICON, STATUS_LABEL=STATUS_LABEL, FLAG_LABEL=FLAG_LABEL,
                        FLAGS=UI_FLAGS, choice_option=choice_option, matched_answer=matched_answer,
                        typo_target=typo_target, typo_diff=typo_diff, how_label=how_label,
-                       short_date=short_date, plural=plural,
+                       short_date=short_date, plural=plural, points_kind=points_kind,
                        asset_v=int(max(f.stat().st_mtime for f in (HERE / "static").iterdir())))
 
     jobs = JobRunner()
@@ -1401,7 +1401,7 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
                 header = sub.readings[0] if sub.readings else None
                 ctx.update(a=cur, sub=sub, qspec=qspec, pos=pos, nxt=nxt, prv=prv, band=band,
                            full_band=full_band, cropped=bounds is not None, readers=readers,
-                           auto=cur.auto, kind=d.kind(cur), accept_kind=accept_kind, is_open=is_open,
+                           auto=cur.auto, kind=d.kind(cur), accept_kind=accept_kind, verdict=points_kind(cur), is_open=is_open,
                            reasons=d.reasons(cur), resolved=d.resolved(cur),
                            match_issues=d.match_issues(sub),
                            student_name=d.name_of.get(sub.student_id) if sub.student_id else None,

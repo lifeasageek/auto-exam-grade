@@ -123,20 +123,20 @@
         </div>
       </form>
       <form class="inline-edit" id="points-form" data-post="/api/answer/{{ a.id }}/points" data-next="after">
-        <label for="points-input">Points <kbd>P</kbd></label>
+        <label for="points-input">Partial credit <kbd>P</kbd></label>
         <div class="row">
-          <input id="points-input" name="points" type="number" step="0.25" min="0" max="{{ a.max_points }}" value="{{ a.points|pts }}">
+          <input id="points-input" name="points" type="number" step="0.25" min="0" max="{{ a.max_points }}" value="{{ a.points|pts }}" class="pts{% if verdict == 'partial' %} current{% endif %}" title="Partial credit: type the points and press Enter">
           <span class="muted">/ {{ a.max_points|pts }}</span>
-          <button class="btn" type="submit">Set</button>
+          <button class="btn" type="submit" disabled title="Type a different number of points first (partial credit)">Set points</button>
         </div>
       </form>
     </section>
 
     <div class="actions" role="group" aria-label="Decide">
-      <button type="button" class="act act-correct{% if accept_kind == 'correct' %} suggested{% endif %}"{% if accept_kind == 'correct' %} title="Agrees with the auto-grade (Enter)" data-suggested{% endif %} data-post="/api/answer/{{ a.id }}/mark" data-body='{"status":"correct"}' data-next="after" data-key="correct">
-        <kbd>C</kbd><span><span aria-hidden="true">✓</span> Correct</span></button>
-      <button type="button" class="act act-wrong{% if accept_kind == 'wrong' %} suggested{% endif %}"{% if accept_kind == 'wrong' %} title="Agrees with the auto-grade (Enter)" data-suggested{% endif %} data-post="/api/answer/{{ a.id }}/mark" data-body='{"status":"wrong"}' data-next="after" data-key="wrong">
-        <kbd>W</kbd><span><span aria-hidden="true">✗</span> Wrong</span></button>
+      <button type="button" class="act act-correct{% if verdict == 'correct' %} current{% endif %}" aria-pressed="{{ 'true' if verdict == 'correct' else 'false' }}"{% if accept_kind == 'correct' %} data-suggested title="The auto-grade says correct; press Enter or click to confirm"{% elif verdict == 'correct' %} title="Current verdict"{% endif %} data-post="/api/answer/{{ a.id }}/mark" data-body='{"status":"correct"}' data-next="after" data-key="correct">
+        <kbd>C</kbd><span><span aria-hidden="true">✓</span> Correct{% if accept_kind == 'correct' %} <span class="vtag">auto</span>{% endif %}</span></button>
+      <button type="button" class="act act-wrong{% if verdict == 'wrong' %} current{% endif %}" aria-pressed="{{ 'true' if verdict == 'wrong' else 'false' }}"{% if accept_kind == 'wrong' %} data-suggested title="The auto-grade says wrong; press Enter or click to confirm"{% elif verdict == 'wrong' %} title="Current verdict"{% endif %} data-post="/api/answer/{{ a.id }}/mark" data-body='{"status":"wrong"}' data-next="after" data-key="wrong">
+        <kbd>W</kbd><span><span aria-hidden="true">✗</span> Wrong{% if accept_kind == 'wrong' %} <span class="vtag">auto</span>{% endif %}</span></button>
     </div>
     <div class="actions-2">
       <button type="button" class="btn" data-post="/api/answer/{{ a.id }}/add-to-key" data-next="after" data-key="addkey"

@@ -816,9 +816,25 @@ dialog.reread h2 { margin: 0 0 12px; }
   table.sessions td.r, table.ua-table td.r { text-align: left; }
 }
 
-/* the verdict that agrees with the auto-grade: Enter presses it */
-.act-c.suggested, .act-correct.suggested { background: var(--ok); color: #fff; }
-.act-w.suggested, .act-wrong.suggested { background: var(--bad); color: #fff; }
-.suggested kbd { background: transparent; color: #fff; border-color: rgba(255,255,255,.5); }
-.act-c.suggested:hover, .act-correct.suggested:hover { background: var(--ok); filter: brightness(1.08); }
-.act-w.suggested:hover, .act-wrong.suggested:hover { background: var(--bad); filter: brightness(1.08); }
+/* current verdict: filled; the other verdict fades back */
+.act-c.current, .act-correct.current, .ib-ok.current { background: var(--ok); border-color: var(--ok); color: #fff; font-weight: 700; box-shadow: 0 0 0 3px var(--ok-tint); }
+.act-w.current, .act-wrong.current, .ib-bad.current { background: var(--bad); border-color: var(--bad); color: #fff; font-weight: 700; box-shadow: 0 0 0 3px var(--bad-tint); }
+.current kbd { background: transparent; color: #fff; border-color: rgba(255,255,255,.5); }
+.act-c.current:hover, .act-correct.current:hover, .act-w.current:hover, .act-wrong.current:hover,
+.ib-ok.current:hover, .ib-bad.current:hover { filter: brightness(1.08); }
+.act-c.current:hover, .act-correct.current:hover, .ib-ok.current:hover { background: var(--ok); }
+.act-w.current:hover, .act-wrong.current:hover, .ib-bad.current:hover { background: var(--bad); }
+.card-actions:has(.current) > .act-c:not(.current), .card-actions:has(.current) > .act-w:not(.current),
+.actions:has(.current) > .act:not(.current) { opacity: .6; }
+.card-actions:has(.current) > button:not(.current):hover, .actions:has(.current) > .act:not(.current):hover { opacity: 1; }
+/* not yet confirmed: the auto-grade's verdict, dashed ring */
+[data-suggested].current { box-shadow: none; outline: 2px dashed currentColor; outline-offset: 2px; }
+.act-c[data-suggested].current, .act-correct[data-suggested].current { outline-color: var(--ok); }
+.act-w[data-suggested].current, .act-wrong[data-suggested].current { outline-color: var(--bad); }
+.vtag { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em;
+  padding: 0 5px; border-radius: 4px; background: rgba(255,255,255,.25); margin-left: 2px; }
+input.pts.current { border-color: var(--warn, #a86b00); box-shadow: 0 0 0 3px rgba(168,107,0,.15); font-weight: 700; }
+.actions .act[data-suggested].current { outline: 2px dashed rgba(255,255,255,.75); outline-offset: -7px; }
+.vtag { display: inline-block; white-space: nowrap; }
+.act .vtag { margin-left: 6px; }
+.act > span { white-space: nowrap; }
