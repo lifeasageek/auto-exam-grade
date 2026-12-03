@@ -1,7 +1,8 @@
 """Password-only login for the dashboard (one shared password, no user id).
 
 The password comes from the AUTOGRADE_PASSWORD env var, or from the first line
-of the file named by AUTOGRADE_PASSWORD_FILE (default: data/.dashboard-password).
+of the file named by AUTOGRADE_PASSWORD_FILE (default: .dashboard-password next to
+the database, e.g. data/.dashboard-password).
 It is never stored in the repo. If neither is set, auth is disabled; that is
 only acceptable when the server listens on localhost.
 
@@ -30,14 +31,15 @@ OPEN_PATHS = ("/login", "/logout", "/healthz")
 # simple brute-force brake: per client address, failures within the window
 _FAIL_WINDOW = 600
 _FAIL_LIMIT = 10  # per client address
-_GLOBAL_FAIL_LIMIT = 100  # all clients together, per window
+_MAX_TRACKED = 10_000  # bound memory; oldest clients are dropped first
 
 
-def load_password() -> str | None:
+def load_password(db_path: str | Path | None = None) -> str | None:
     pw = (os.environ.get("AUTOGRADE_PASSWORD") or "").strip()
     if pw:
         return pw
-    path = Path(os.environ.get("AUTOGRADE_PASSWORD_FILE", "data/.dashboard-password"))
+    default = (Path(db_path).resolve().parent if db_path else Path("data")) / ".dashboard-password"
+    path = Path(os.environ.get("AUTOGRADE_PASSWORD_FILE") or default)
     if path.is_file():
         line = path.read_text(encoding="utf-8").splitlines()
         if line and line[0].strip():
@@ -78,8 +80,12 @@ class PasswordAuth:
         now = time.time()
         self._fails = {c: ts for c, ts in ((c, [t for t in ts if now - t < _FAIL_WINDOW])
                                            for c, ts in self._fails.items()) if ts}
+        if len(self._fails) > _MAX_TRACKED:
+            for c in sorted(self._fails, key=lambda c: self._fails[c][-1])[: len(self._fails) - _MAX_TRACKED]:
+                del self._fails[c]
         fails = self._fails.setdefault(client, [])
-        if len(fails) >= _FAIL_LIMIT or sum(map(len, self._fails.values())) >= _GLOBAL_FAIL_LIMIT:
+        # No global cap: it would let anyone lock every grader out.
+        if len(fails) >= _FAIL_LIMIT:
             return None
         ok = hmac.compare_digest(attempt.encode(), self.password.encode())
         if not ok:
@@ -88,8 +94,12 @@ class PasswordAuth:
 
 
 def _client(request: Request) -> str:
-    return (request.headers.get("cf-connecting-ip")
-            or (request.client.host if request.client else "?"))
+    """Client address for rate limiting. cf-connecting-ip is set by Cloudflare and is
+    trusted only when the connection comes from the local cloudflared process."""
+    peer = request.client.host if request.client else "?"
+    if peer in ("127.0.0.1", "::1"):
+        return request.headers.get("cf-connecting-ip") or peer
+    return peer
 
 
 def _login_page(error: str = "", next_url: str = "/") -> HTMLResponse:
@@ -113,7 +123,7 @@ border:0;border-radius:6px;background:#1d1d1b;color:#fff;cursor:pointer}} .err{{
 
 def install(app, db_path: str) -> PasswordAuth | None:
     """Add login routes and the auth middleware to a FastAPI app."""
-    password = load_password()
+    password = load_password(db_path)
     if not password:
         return None
     auth = PasswordAuth(password, db_path)

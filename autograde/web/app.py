@@ -930,7 +930,7 @@ def serve(db_path: str | Path, host: str = "127.0.0.1", port: int = 8000) -> Non
 
     from .auth import load_password
     exposed = host not in ("127.0.0.1", "localhost", "::1") or os.environ.get("AUTOGRADE_REQUIRE_PASSWORD") == "1"
-    if exposed and not load_password():
+    if exposed and not load_password(db_path):
         raise SystemExit("refusing to serve without a password: set AUTOGRADE_PASSWORD or "
                          "write it to data/.dashboard-password")
     uvicorn.run(create_app(db_path), host=host, port=port, log_level="info", proxy_headers=True,

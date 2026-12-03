@@ -75,7 +75,7 @@ def env_pw(monkeypatch, tmp_path):
 def secured(env_pw, tmp_path):
     app, a = build_app(tmp_path)
     assert a is not None
-    client = TestClient(app, follow_redirects=False)
+    client = TestClient(app, follow_redirects=False, client=("127.0.0.1", 50000))  # like cloudflared
     return app, a, client
 
 
@@ -426,18 +426,14 @@ def test_fewer_failures_than_limit_do_not_lock(secured):
     assert login(c, password=PW, ip=ip).status_code == 303
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "WEAKNESS: the lockout key is the client-supplied cf-connecting-ip header, trusted "
-    "unconditionally. Any client that can reach the origin without passing through "
-    "Cloudflare (e.g. uvicorn bound to 0.0.0.0, or a LAN peer) rotates the header to get "
-    "unlimited guesses. There is also no global failure cap, and _fails grows without bound "
-    "(one entry per spoofed key). Trust the header only from 127.0.0.1/the tunnel, and add a "
-    "global limit."))
 def test_rotating_cf_connecting_ip_from_same_socket_does_not_bypass_lockout(secured):
-    _, _, c = secured
+    """A client that reaches the origin directly (not via the local cloudflared)
+    cannot dodge the lockout by rotating cf-connecting-ip: the socket peer is used."""
+    app, _, _ = secured
+    direct = TestClient(app, follow_redirects=False, client=("198.51.100.66", 4444))
     for i in range(authmod._FAIL_LIMIT * 3):
-        login(c, password="guess", ip=f"10.0.{i // 250}.{i % 250}")
-    r = login(c, password=PW, ip="10.9.9.9")
+        login(direct, password="guess", ip=f"10.0.{i // 250}.{i % 250}")
+    r = login(direct, password=PW, ip="10.9.9.9")
     assert "Too many attempts" in r.text
 
 
@@ -533,3 +529,19 @@ def test_other_methods_protected(secured, method):
 
 def test_open_paths_are_exact(secured):
     assert authmod.OPEN_PATHS == ("/login", "/logout", "/healthz")
+
+
+def test_cf_connecting_ip_trusted_only_from_loopback():
+    from starlette.requests import Request
+    def req(peer, ip):
+        return Request({"type": "http", "client": (peer, 1), "headers": [(b"cf-connecting-ip", ip.encode())]})
+    assert authmod._client(req("127.0.0.1", "203.0.113.9")) == "203.0.113.9"
+    assert authmod._client(req("198.51.100.7", "203.0.113.9")) == "198.51.100.7"
+
+
+def test_failed_logins_from_many_clients_do_not_lock_out_others(secured):
+    _, _, c = secured
+    for i in range(150):
+        login(c, password="guess", ip=f"203.0.113.{i % 250}")
+    r = login(c, password=PW, ip="198.51.100.20")
+    assert r.status_code == 303
