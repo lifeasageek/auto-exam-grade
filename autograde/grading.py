@@ -1,19 +1,291 @@
-"""Normalize and grade answers; combine readers into flags. (stub: owned by grading agent)"""
+"""Normalize and grade answers; combine readers into flags."""
 from __future__ import annotations
-from .models import AnswerReading, ExamSpec, GradeResult, QuestionSpec, SheetReading
 
+import re
+import unicodedata
+from dataclasses import dataclass, field
+
+from rapidfuzz.distance import Levenshtein
+
+from .models import (REVIEW_FLAGS, AnswerReading, ExamSpec, GradeResult,
+                     QuestionSpec, SheetReading)
+
+# ---------------------------------------------------------------- normalization
+
+_WS = re.compile(r"\s+")
+# hyphen-minus, hyphen, non-breaking hyphen, figure dash, en/em dash, horizontal
+# bar, minus sign, slash, underscore, whitespace: all equivalent word separators
+_SEP = re.compile(r"[\s\-‐‑‒–—―−/_]+")
+
+
+def normalize_text(text: str, case_sensitive: bool = False) -> str:
+    """Common normalization: NFKC, collapse whitespace, trim, strip trailing . and ,"""
+    t = unicodedata.normalize("NFKC", text or "")
+    t = _WS.sub(" ", t).strip()
+    t = re.sub(r"[\s.,]+$", "", t)
+    return t if case_sensitive else t.casefold()
+
+
+def word_forms(text: str, case_sensitive: bool = False) -> tuple[str, str]:
+    """(spaced, compact): separators unified to one space, and removed entirely."""
+    spaced = _SEP.sub(" ", normalize_text(text, case_sensitive)).strip()
+    return spaced, spaced.replace(" ", "")
+
+
+# circled / dingbat digits -> plain numbers. Mapped before NFKC so that "①②"
+# becomes two numbers ("1 2"), not "12".
+_CIRCLED: dict[str, int] = {}
+for _i in range(20):
+    _CIRCLED[chr(0x2460 + _i)] = _i + 1  # ① .. ⑳
+    _CIRCLED[chr(0x2474 + _i)] = _i + 1  # ⑴ .. ⒇
+    _CIRCLED[chr(0x2488 + _i)] = _i + 1  # ⒈ .. ⒛
+for _i in range(10):
+    _CIRCLED[chr(0x2776 + _i)] = _i + 1  # ❶ .. ❿
+    _CIRCLED[chr(0x2780 + _i)] = _i + 1  # ➀ .. ➉
+    _CIRCLED[chr(0x278A + _i)] = _i + 1  # ➊ .. ➓
+_CIRCLED["⓪"] = 0  # ⓪
+
+_NUM_WORDS = {w: i for i, w in enumerate(
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen "
+    "fourteen fifteen sixteen seventeen eighteen nineteen twenty".split())}
+_NUM_WORD_RE = re.compile(r"\b(" + "|".join(_NUM_WORDS) + r")\b")
+
+
+def parse_choice(text: str) -> list[int]:
+    """Distinct option numbers in order of appearance: "2", "②", "(2)", "2번", "two"."""
+    t = "".join(f" {_CIRCLED[c]} " if c in _CIRCLED else c for c in text or "")
+    t = unicodedata.normalize("NFKC", t).casefold()
+    found: list[tuple[int, int]] = [(m.start(), int(m.group())) for m in re.finditer(r"\d+", t)]
+    found += [(m.start(), _NUM_WORDS[m.group(1)]) for m in _NUM_WORD_RE.finditer(t)]
+    out: list[int] = []
+    for _, n in sorted(found):
+        if n not in out:
+            out.append(n)
+    return out
+
+
+_NUMBER_RE = re.compile(
+    r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?:\s*/\s*\d+(?:\.\d+)?)?")
+
+
+def parse_numbers(text: str) -> list[float]:
+    """Distinct numeric values in text: ints, floats, fractions, thousands separators."""
+    t = unicodedata.normalize("NFKC", text or "")
+    t = t.replace("−", "-").replace("⁄", "/")
+    t = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", t)  # 1,000,000 -> 1000000
+    out: list[float] = []
+    for m in _NUMBER_RE.finditer(t):
+        s = m.group().replace(" ", "")
+        try:
+            if "/" in s:
+                num, den = s.split("/")
+                if float(den) == 0:
+                    continue
+                v = float(num) / float(den)
+            else:
+                v = float(s)
+        except ValueError:
+            continue
+        if not any(abs(v - o) <= 1e-12 * max(1.0, abs(o)) for o in out):
+            out.append(v)
+    return out
+
+
+def _fmt_num(v: float) -> str:
+    return str(int(v)) if float(v).is_integer() and abs(v) < 1e15 else repr(v)
+
+
+def _num_eq(a: float, b: float, tol: float) -> bool:
+    return abs(a - b) <= tol + 1e-9 * max(1.0, abs(a), abs(b))
+
+
+def _plain_number(text: str) -> float | None:
+    """Value if text is just one number (no other words), else None."""
+    t = normalize_text(text)
+    t = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", t)
+    if not re.fullmatch(_NUMBER_RE, t):
+        return None
+    vals = parse_numbers(t)
+    return vals[0] if len(vals) == 1 else None
+
+
+# ---------------------------------------------------------------- grading core
+
+@dataclass
+class _Analysis:
+    normalized: str
+    key: object  # what readers must agree on
+    correct: bool | None
+    matched: str | None = None
+    flags: list[str] = field(default_factory=list)
+
+
+def _word_match(q: QuestionSpec, text: str) -> str | None:
+    spaced, compact = word_forms(text, q.case_sensitive)
+    num = _plain_number(text)
+    for a in q.answers:
+        a_sp, a_cp = word_forms(a, q.case_sensitive)
+        if spaced == a_sp or compact == a_cp:
+            return a
+        if num is not None:
+            a_num = _plain_number(a)
+            if a_num is not None and _num_eq(num, a_num, q.tolerance):
+                return a
+    return None
+
+
+def _closest_word(q: QuestionSpec, text: str) -> tuple[str | None, int]:
+    spaced, compact = word_forms(text, q.case_sensitive)
+    best, best_d = None, 10**9
+    for a in q.answers:
+        a_sp, a_cp = word_forms(a, q.case_sensitive)
+        d = min(Levenshtein.distance(spaced, a_sp), Levenshtein.distance(compact, a_cp))
+        # a guess sharing nothing with a very short answer is not a "near miss"
+        if d >= len(a_cp):
+            continue
+        if d < best_d:
+            best, best_d = a, d
+    return best, best_d
+
+
+def _analyze(q: QuestionSpec, text: str, near_miss_distance: int) -> _Analysis:
+    norm = normalize_text(text, q.case_sensitive)
+    if not norm:
+        return _Analysis("", "", False, flags=["blank"])
+
+    if q.type == "choice":
+        nums = parse_choice(text)
+        if not nums:
+            return _Analysis(norm, norm, None, flags=["unparseable"])
+        normalized = ",".join(str(n) for n in nums)
+        if len(nums) > 1:
+            return _Analysis(normalized, tuple(sorted(nums)), None, flags=["multiple_answers"])
+        for a in q.answers:
+            if parse_choice(a)[:1] == nums:
+                return _Analysis(normalized, nums[0], True, a)
+        return _Analysis(normalized, nums[0], False)
+
+    if q.type == "number":
+        matched = _word_match(q, text)  # e.g. accepted "4 kB" vs written "4kB"
+        vals = parse_numbers(text)
+        if matched is not None:
+            key = vals[0] if len(vals) == 1 else word_forms(text, q.case_sensitive)[1]
+            return _Analysis(_fmt_num(vals[0]) if len(vals) == 1 else norm, key, True, matched)
+        if not vals:
+            return _Analysis(norm, norm, None, flags=["unparseable"])
+        if len(vals) > 1:
+            return _Analysis(",".join(_fmt_num(v) for v in vals), tuple(vals), None,
+                             flags=["multiple_answers"])
+        v = vals[0]
+        best, best_diff = None, float("inf")
+        for a in q.answers:
+            a_vals = parse_numbers(a)
+            if len(a_vals) != 1:
+                continue
+            if _num_eq(v, a_vals[0], q.tolerance):
+                return _Analysis(_fmt_num(v), v, True, a)
+            if abs(v - a_vals[0]) < best_diff:
+                best, best_diff = a, abs(v - a_vals[0])
+        return _Analysis(_fmt_num(v), v, False, best)
+
+    # word
+    spaced, compact = word_forms(text, q.case_sensitive)
+    matched = _word_match(q, text)
+    if matched is not None:
+        return _Analysis(spaced, compact, True, matched)
+    closest, d = _closest_word(q, text)
+    flags = ["near_miss"] if closest is not None and d <= near_miss_distance else []
+    return _Analysis(spaced, compact, False, closest, flags)
+
+
+def award_points(q: QuestionSpec, correct: bool | None, matched: str | None = None) -> float:
+    """Points for an auto-graded answer. Partial credit (e.g. per accepted answer,
+    or for near misses) would go here; for now it is all-or-nothing."""
+    return q.points if correct else 0.0
+
+
+def _status(flags: list[str], correct: bool | None) -> str:
+    if any(f in REVIEW_FLAGS for f in flags) or correct is None:
+        return "review"
+    return "correct" if correct else "wrong"
+
+
+def _result(q: QuestionSpec, text: str, a: _Analysis, flags: list[str]) -> GradeResult:
+    flags = [f for f in dict.fromkeys(flags)]  # dedupe, keep order
+    return GradeResult(
+        question=q.id, final_text=text, normalized=a.normalized, auto_correct=a.correct,
+        points=award_points(q, a.correct, a.matched), max_points=q.points,
+        status=_status(flags, a.correct), flags=flags, matched_answer=a.matched,
+    )
+
+
+def _no_key(q: QuestionSpec, text: str) -> _Analysis:
+    return _Analysis(normalize_text(text, q.case_sensitive), None, None)
+
+
+# ---------------------------------------------------------------- public API
 
 def grade_text(q: QuestionSpec, text: str, near_miss_distance: int = 2) -> GradeResult:
     """Grade one answer string (used for manual text corrections and key edits)."""
-    raise NotImplementedError
+    a = _analyze(q, text, near_miss_distance) if q.answers else _no_key(q, text)
+    return _result(q, text, a, list(a.flags))
 
 
 def grade_question(q: QuestionSpec, readings: list[AnswerReading | None],
                    near_miss_distance: int = 2) -> GradeResult:
     """Grade one question from all readers' readings (None = reader did not find it)."""
-    raise NotImplementedError
+    present = [r for r in readings if r is not None]
+    if not present:
+        return GradeResult(question=q.id, final_text="", normalized="", auto_correct=False,
+                           points=0.0, max_points=q.points, status="wrong", flags=["missing"])
+
+    def text_of(r: AnswerReading) -> str:
+        return "" if r.blank else r.text
+
+    def analyze(r: AnswerReading | None) -> _Analysis:
+        if r is None:  # not found: counts as "nothing written" for agreement
+            return _Analysis("", "", False)
+        if not q.answers:
+            return _no_key(q, text_of(r))
+        return _analyze(q, text_of(r), near_miss_distance)
+
+    primary = present[0]
+    a = analyze(primary)
+    flags = list(a.flags)
+    if len(readings) > 1 and len({repr(analyze(r).key) for r in readings}) > 1:
+        flags.append("reader_disagree")
+    if any(r.hedges for r in present):
+        flags.append("hedged")
+    if any(r.crossed_out for r in present):
+        flags.append("crossed_out")
+    if any(r.confidence == "low" for r in present):
+        flags.append("low_confidence")
+    return _result(q, text_of(primary), a, flags)
+
+
+def _label(s: str) -> str:
+    """Lenient question-label normalization: "Q1." / "q 1" / "1)" -> "1"."""
+    t = normalize_text(s).replace(" ", "")
+    t = re.sub(r"^(q|question|문제|문항)", "", t)
+    return re.sub(r"[.)\]:번]+$", "", t)
 
 
 def grade_sheet(spec: ExamSpec, readings: list[SheetReading]) -> list[GradeResult]:
     """One GradeResult per question in spec order."""
-    raise NotImplementedError
+    results: list[GradeResult] = []
+    for q in spec.questions:
+        per_reader: list[AnswerReading | None] = []
+        dup_conflict = False
+        for sr in readings:
+            hits = [ar for ar in sr.answers if _label(ar.question) == _label(q.id)]
+            per_reader.append(hits[0] if hits else None)
+            # the same reader reporting two different answers for one question
+            if len({normalize_text("" if h.blank else h.text, q.case_sensitive)
+                    for h in hits}) > 1:
+                dup_conflict = True
+        g = grade_question(q, per_reader, spec.near_miss_distance)
+        if dup_conflict and "multiple_answers" not in g.flags:
+            g.flags.append("multiple_answers")
+            g.status = "review"
+        results.append(g)
+    return results

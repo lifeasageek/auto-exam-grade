@@ -1,7 +1,36 @@
-"""Handwriting readers. A reader never sees the answer key. (stub: owned by recognition agent)"""
+"""Handwriting readers. A reader never sees the answer key.
+
+Readers turn one student's page images into a SheetReading: what is written,
+transcribed literally. Grading happens later, elsewhere, against the key.
+
+  ClaudeReader   reads the pages with a Claude vision model (structured JSON output)
+  ImportReader   returns readings from a JSON file (ground truth, manual entry, cached runs)
+  read_batch()   reads many sheets; uses the Message Batches API for ClaudeReader
+"""
 from __future__ import annotations
-from typing import Protocol
-from .models import ExamSpec, SheetImages, SheetReading
+
+import base64
+import io
+import json
+import logging
+import random
+import re
+import time
+from pathlib import Path
+from typing import Any, Iterable, Protocol
+
+from PIL import Image
+
+from .models import AnswerReading, ExamSpec, SheetImages, SheetReading
+
+log = logging.getLogger(__name__)
+
+DEFAULT_MODEL = "claude-sonnet-5-5"
+DEFAULT_MAX_IMAGE_PX = 2000
+# models that accept the server-side refusal fallback (`fallbacks: "default"`)
+_FALLBACK_MODELS = {"claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-5", "claude-fable-5-1", "claude-fable-5-2"}
+_FALLBACK_BETA = "server-side-fallback-2026-07-01"
+_MAX_B64_BYTES = 9_000_000  # API limit is 10 MB base64 per image
 
 
 class Reader(Protocol):
@@ -9,6 +38,490 @@ class Reader(Protocol):
     def read(self, sheet: SheetImages, spec: ExamSpec) -> SheetReading: ...
 
 
+class RecognitionError(RuntimeError):
+    """The model returned no usable reading (refusal, truncation, invalid JSON)."""
+
+
+# ------------------------------------------------------------------ prompt
+
+SYSTEM_PROMPT = """\
+You transcribe handwritten answer sheets from a university quiz or exam. You are a careful, literal \
+reader, not a grader: you do not know the correct answers, and whether an answer is right does not \
+matter to your job. Your transcription is graded later by someone else against an answer key, so any \
+"fixing" you do (correcting spelling, completing a word, choosing the more sensible option) silently \
+changes a student's grade. Report exactly what the student wrote.
+
+## The sheets
+Students write on blank paper with no printed template. Each image is one page, already rotated to be \
+upright, though the rotation may be imperfect. A sheet may have several pages; the user message labels \
+them "Page 0", "Page 1", and so on.
+- Near the top of the first page the student writes a student ID, usually like 2026-16180 (four digits, \
+a dash, five digits), and a name, usually Korean (e.g. 김민준), sometimes English. Either may be missing, \
+partly illegible, or written in an unusual place.
+- Below that are answers, each labelled with a question number in varied styles: "1.", "1)", "Q1.", \
+"Q 1", "#1.", "(1)", "문1", "3a", "3-a". The user message lists the question ids on this exam and their \
+types. Map each label to one of those ids (for example "Q 1" -> "1", "#3." -> "3"). If a label clearly \
+matches none of them, put the label as written in `question` and explain in `warnings`.
+- Other writing can appear anywhere: a date in a corner, a course name, doodles, notes to the grader. \
+Put it in `other_text`, not in an answer.
+
+## Reading each answer
+- `final_answer` is the student's final answer only, exactly as written: keep the original spelling, \
+capitalization, language (English or Korean), spacing, and any misspellings (write "priviledge" if that \
+is what is written). Do not translate. Do not add words that are not there.
+- Multiple-choice answers: students write the option number, often circled (①, a hand-drawn circle \
+around 2, "(2)"). Report the plain digit: "2". If several options are written, the final one is the one \
+that is not crossed out; if two remain un-crossed and you cannot tell which is final, give the one that \
+looks final and mention the other in `hedges`, with confidence "low".
+- Crossed-out attempts: anything struck through, scribbled over, or marked with an X is not the answer. \
+Put each crossed-out attempt in `crossed_out` (as best you can read it; "?" if illegible) and give the \
+remaining answer in `final_answer`. Example: "ⓧ ②" where the circled 1 is crossed out -> final_answer \
+"2", crossed_out ["1"].
+- Hedged alternatives: a tentative alternative such as "asynchronously (independently?)" -> final_answer \
+"asynchronously", hedges ["independently?"]. Keep the hedge text as written, without the parentheses.
+- Explanations: students sometimes add a justification or comment after the answer, often in Korean. \
+The answer itself goes in `final_answer`; the rest goes in `extra_text`, transcribed as written.
+- Blank: if nothing (or only crossed-out text) is written for a question, set `blank` true and \
+`final_answer` "". If a question id from the list does not appear on any page at all, leave it out; do \
+not invent an entry for it.
+- Never guess silently. If a word is hard to read, give your best reading and lower the confidence.
+
+## Confidence
+`confidence` is how sure you are that `final_answer` matches what is written (not whether it is \
+correct): "high" when the writing is clear, "medium" when one or two characters are uncertain, "low" \
+when you are guessing, or when it is unclear which of several answers is final. Use \
+`header_confidence` the same way for the student ID and name together.
+
+## Position
+For each answer, give `page` (0-based page index) and the approximate vertical extent of the answer's \
+writing, label included, as `y_top` and `y_bottom`: fractions of the page height, where 0 is the top \
+edge and 1 the bottom edge.
+
+## Page orientation and problems
+For each page, report `orientation`: "upright" if the writing reads normally, otherwise \
+"upside_down", "rotated_left" (text runs bottom-to-top), or "rotated_right" (text runs top-to-bottom). \
+If a page is upside down or rotated, still transcribe it. Put anything a human reviewer should know in \
+`warnings` (for example "answer 3 is written over answer 2", "page is cut off at the bottom", "two \
+different answers labelled 4").
+
+Respond only with the JSON object described by the schema.
+"""
+
+_CONF = {"type": "string", "enum": ["high", "medium", "low"]}
+_STR_LIST = {"type": "array", "items": {"type": "string"}}
+
+# Static on purpose: the question ids vary per exam and go in the user message, so the
+# compiled grammar and the cached system prompt are reused across exams. Every property
+# is required, which keeps the schema well inside the structured-output complexity limits.
+RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "student_id_text": {"type": "string", "description": "student ID as written; digits and dashes only if possible; '' if absent"},
+        "name_text": {"type": "string", "description": "student name as written; '' if absent"},
+        "header_confidence": _CONF,
+        "pages": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "page": {"type": "integer"},
+                    "orientation": {"type": "string", "enum": ["upright", "upside_down", "rotated_left", "rotated_right"]},
+                },
+                "required": ["page", "orientation"],
+                "additionalProperties": False,
+            },
+        },
+        "answers": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "label_as_written": {"type": "string", "description": "the question label exactly as written, e.g. 'Q 1.'"},
+                    "question": {"type": "string", "description": "the matching question id from the list"},
+                    "page": {"type": "integer"},
+                    "final_answer": {"type": "string"},
+                    "blank": {"type": "boolean"},
+                    "crossed_out": _STR_LIST,
+                    "hedges": _STR_LIST,
+                    "extra_text": {"type": "string"},
+                    "confidence": _CONF,
+                    "y_top": {"type": "number"},
+                    "y_bottom": {"type": "number"},
+                },
+                "required": ["label_as_written", "question", "page", "final_answer", "blank", "crossed_out",
+                             "hedges", "extra_text", "confidence", "y_top", "y_bottom"],
+                "additionalProperties": False,
+            },
+        },
+        "other_text": {"type": "string"},
+        "warnings": _STR_LIST,
+    },
+    "required": ["student_id_text", "name_text", "header_confidence", "pages", "answers", "other_text", "warnings"],
+    "additionalProperties": False,
+}
+
+
+def reader_view(spec: ExamSpec) -> dict[str, Any]:
+    """The only part of an ExamSpec a reader may see: question ids and types. No answers,
+    no question text or options (which can give away the answer)."""
+    return {
+        "pages_per_student": spec.pages_per_student,
+        "num_questions": len(spec.questions),
+        "questions": [{"id": q.id, "type": q.type} for q in spec.questions],
+    }
+
+
+_TYPE_HINT = {
+    "choice": "multiple choice: report the option number as a plain digit",
+    "word": "a word or short phrase, English or Korean",
+    "number": "a number: transcribe the digits, signs, and decimal point as written",
+}
+
+
+def _user_text(sheet: SheetImages, spec: ExamSpec) -> str:
+    view = reader_view(spec)
+    lines = [
+        f"This sheet has {len(sheet.pages)} page(s), shown above. "
+        f"The exam has {view['num_questions']} questions:",
+    ]
+    for q in view["questions"]:
+        lines.append(f'- "{q["id"]}" ({_TYPE_HINT.get(q["type"], q["type"])})')
+    low = [i for i, p in enumerate(sheet.pages) if p.rotation_confidence == "low"]
+    if low:
+        lines.append(f"Automatic rotation was uncertain for page(s) {', '.join(map(str, low))}; "
+                     "check their orientation.")
+    lines.append("Transcribe the header and every answer you find.")
+    return "\n".join(lines)
+
+
+def encode_image(path: str | Path, max_px: int = DEFAULT_MAX_IMAGE_PX) -> str:
+    """PNG, base64, long edge <= max_px (aspect ratio kept, so y fractions are unaffected)."""
+    with Image.open(path) as im:
+        im.load()
+        if im.mode not in ("RGB", "L"):
+            im = im.convert("RGB")
+        if max(im.size) > max_px:
+            scale = max_px / max(im.size)
+            im = im.resize((max(1, round(im.width * scale)), max(1, round(im.height * scale))), Image.LANCZOS)
+        data = _png_bytes(im)
+        if len(data) * 4 / 3 > _MAX_B64_BYTES and im.mode != "L":
+            data = _png_bytes(im.convert("L"))  # scans are effectively grayscale
+    return base64.standard_b64encode(data).decode("ascii")
+
+
+def _png_bytes(im: Image.Image) -> bytes:
+    buf = io.BytesIO()
+    im.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+# ------------------------------------------------------------------ label / answer normalization
+
+_CIRCLED = {chr(0x2460 + i): str(i + 1) for i in range(20)}          # ① .. ⑳
+_CIRCLED.update({chr(0x2776 + i): str(i + 1) for i in range(10)})    # ❶ .. ❿
+_CIRCLED.update({chr(0x2780 + i): str(i + 1) for i in range(10)})    # ➀ .. ➉
+_CIRCLED.update({chr(0x278A + i): str(i + 1) for i in range(10)})    # ➊ .. ➓
+_LABEL_PREFIX = re.compile(r"^(?:q(?:uestion)?|no|prob(?:lem)?|문제|문항|문|#)\s*\.?\s*", re.I)
+
+
+def _label_key(label: str) -> str:
+    s = label.strip().lower()
+    s = re.sub(r"^[(\[]\s*", "", s)
+    s = _LABEL_PREFIX.sub("", s)
+    s = re.sub(r"[\s.):\]\-_,]+", "", s)
+    return s
+
+
+def normalize_label(label: str, ids: Iterable[str]) -> str | None:
+    """Map a written label ('Q 1.', '#1', '(3-a)') to a spec id, or None if none matches."""
+    ids = list(ids)
+    if label in ids:
+        return label
+    key = _label_key(label)
+    if not key:
+        return None
+    for i in ids:
+        if _label_key(i) == key:
+            return i
+    # leading zeros: "01" -> "1"
+    stripped = key.lstrip("0") or "0"
+    for i in ids:
+        if (_label_key(i).lstrip("0") or "0") == stripped:
+            return i
+    return None
+
+
+def normalize_choice(text: str) -> str:
+    """'①' / '(2)' / ' 2 ' / '②번' -> '2'. Leaves text alone if no single option number is found."""
+    s = "".join(_CIRCLED.get(c, c) for c in text).strip()
+    m = re.fullmatch(r"[(\[]?\s*(\d{1,2})\s*[)\].]?\s*(?:번)?", s)
+    return m.group(1) if m else s
+
+
+def _clamp01(x: Any) -> float | None:
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return min(1.0, max(0.0, v))
+
+
+_ORIENTATION_TEXT = {
+    "upside_down": "appears upside down",
+    "rotated_left": "appears rotated 90° (text runs bottom-to-top)",
+    "rotated_right": "appears rotated 90° (text runs top-to-bottom)",
+}
+
+
+def to_sheet_reading(raw: dict[str, Any], sheet: SheetImages, spec: ExamSpec, reader: str) -> SheetReading:
+    """Map the model's JSON to a SheetReading: labels to spec ids, choices to digits,
+    one answer per spec question (in spec order), missing questions blank with a warning."""
+    ids = [q.id for q in spec.questions]
+    qtype = {q.id: q.type for q in spec.questions}
+    n_pages = max(1, len(sheet.pages))
+    warnings: list[str] = []
+
+    for p in raw.get("pages") or []:
+        o = p.get("orientation", "upright")
+        if o != "upright":
+            warnings.append(f"page {p.get('page', 0)} {_ORIENTATION_TEXT.get(o, o)}")
+
+    found: dict[str, AnswerReading] = {}
+    extras: list[AnswerReading] = []
+    for a in raw.get("answers") or []:
+        written = str(a.get("label_as_written") or "")
+        qid = normalize_label(str(a.get("question") or ""), ids) or normalize_label(written, ids)
+        text = str(a.get("final_answer") or "").strip()
+        crossed = [str(c) for c in a.get("crossed_out") or [] if str(c).strip()]
+        if qid and qtype[qid] == "choice":
+            text = normalize_choice(text)
+            crossed = [normalize_choice(c) for c in crossed]
+        y0, y1 = _clamp01(a.get("y_top")), _clamp01(a.get("y_bottom"))
+        if y0 is not None and y1 is not None and y0 > y1:
+            y0, y1 = y1, y0
+        try:
+            page = min(max(int(a.get("page", 0)), 0), n_pages - 1)
+        except (TypeError, ValueError):
+            page = 0
+        conf = a.get("confidence") if a.get("confidence") in ("high", "medium", "low") else "medium"
+        ans = AnswerReading(
+            question=qid or (_label_key(written) or written or "?"),
+            text=text,
+            blank=bool(a.get("blank")) or text == "",
+            crossed_out=crossed,
+            hedges=[str(h) for h in a.get("hedges") or [] if str(h).strip()],
+            extra_text=str(a.get("extra_text") or "").strip(),
+            confidence=conf,
+            y_top=y0, y_bottom=y1, page=page,
+        )
+        if ans.blank:
+            ans.text = ""
+        if qid is None:
+            warnings.append(f"label {written!r} does not match any question id; read {text!r}")
+            extras.append(ans)
+        elif qid in found:
+            warnings.append(f"question {qid} answered more than once; kept {found[qid].text!r}, also read {text!r}")
+        else:
+            found[qid] = ans
+
+    answers: list[AnswerReading] = []
+    for qid in ids:
+        if qid in found:
+            answers.append(found[qid])
+        else:
+            warnings.append(f"question {qid} not found on the sheet")
+            answers.append(AnswerReading(question=qid, text="", blank=True, confidence="low"))
+    answers.extend(extras)
+
+    warnings.extend(str(w) for w in raw.get("warnings") or [] if str(w).strip())
+    hc = raw.get("header_confidence")
+    return SheetReading(
+        reader=reader,
+        student_id_text=str(raw.get("student_id_text") or "").strip(),
+        name_text=str(raw.get("name_text") or "").strip(),
+        header_confidence=hc if hc in ("high", "medium", "low") else "medium",
+        answers=answers,
+        other_text=str(raw.get("other_text") or "").strip(),
+        warnings=warnings,
+    )
+
+
+# ------------------------------------------------------------------ Claude reader
+
+def _is_transient(exc: Exception) -> bool:
+    import anthropic
+    if isinstance(exc, anthropic.APIConnectionError):  # includes timeouts
+        return True
+    if isinstance(exc, anthropic.APIStatusError):
+        return exc.status_code in (408, 409, 429) or exc.status_code >= 500
+    return False
+
+
+class ClaudeReader:
+    """Reads one sheet per request: all its page images plus a static, cached system prompt,
+    with the answer constrained to RESPONSE_SCHEMA via structured outputs."""
+
+    def __init__(self, model: str = DEFAULT_MODEL, client: Any = None,
+                 max_image_px: int = DEFAULT_MAX_IMAGE_PX, *, effort: str | None = "high",
+                 max_tokens: int = 16000, retries: int = 4, fallbacks: bool = True):
+        self.model = model
+        self.name = f"claude:{model}"
+        self.max_image_px = max_image_px
+        self.effort = effort
+        self.max_tokens = max_tokens
+        self.retries = retries
+        # server-side refusal fallback; only where the model supports it, never in batches
+        self.use_fallbacks = fallbacks and model in _FALLBACK_MODELS
+        self._client = client
+        self._sleep = time.sleep
+
+    @property
+    def client(self) -> Any:
+        if self._client is None:
+            import anthropic
+            self._client = anthropic.Anthropic(max_retries=3)
+        return self._client
+
+    def build_request(self, sheet: SheetImages, spec: ExamSpec) -> dict[str, Any]:
+        """Messages API params (no fallbacks), shared by read() and the batch path."""
+        content: list[dict[str, Any]] = []
+        for i, page in enumerate(sheet.pages):
+            content.append({"type": "text", "text": f"Page {i}:"})
+            content.append({"type": "image", "source": {
+                "type": "base64", "media_type": "image/png",
+                "data": encode_image(page.path, self.max_image_px)}})
+        content.append({"type": "text", "text": _user_text(sheet, spec)})
+        output_config: dict[str, Any] = {"format": {"type": "json_schema", "schema": RESPONSE_SCHEMA}}
+        if self.effort:
+            output_config["effort"] = self.effort
+        return {
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "system": [{"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}],
+            "messages": [{"role": "user", "content": content}],
+            "output_config": output_config,
+        }
+
+    def parse_response(self, message: Any, sheet: SheetImages, spec: ExamSpec) -> SheetReading:
+        stop = getattr(message, "stop_reason", None)
+        if stop == "refusal":
+            details = getattr(message, "stop_details", None)
+            raise RecognitionError(f"sheet {sheet.sheet_index}: model refused ({getattr(details, 'category', None)})")
+        if stop == "max_tokens":
+            raise RecognitionError(f"sheet {sheet.sheet_index}: output truncated at max_tokens={self.max_tokens}")
+        text = "".join(b.text for b in message.content if getattr(b, "type", None) == "text")
+        try:
+            raw = json.loads(text)
+        except json.JSONDecodeError as e:
+            raise RecognitionError(f"sheet {sheet.sheet_index}: response is not JSON: {text[:200]!r}") from e
+        return to_sheet_reading(raw, sheet, spec, self.name)
+
+    def _create(self, params: dict[str, Any]) -> Any:
+        if self.use_fallbacks:
+            return self.client.beta.messages.create(
+                **params, betas=[_FALLBACK_BETA], fallbacks="default")
+        return self.client.messages.create(**params)
+
+    def read(self, sheet: SheetImages, spec: ExamSpec) -> SheetReading:
+        params = self.build_request(sheet, spec)
+        for attempt in range(self.retries + 1):
+            try:
+                message = self._create(params)
+                break
+            except Exception as e:  # noqa: BLE001 - filtered by _is_transient
+                if attempt >= self.retries or not _is_transient(e):
+                    raise
+                delay = min(60.0, 2.0 * 2 ** attempt) + random.uniform(0, 1)
+                log.warning("sheet %s: transient API error (%s); retry %d in %.0fs",
+                            sheet.sheet_index, e, attempt + 1, delay)
+                self._sleep(delay)
+        return self.parse_response(message, sheet, spec)
+
+
+# ------------------------------------------------------------------ import reader
+
+class ImportReader:
+    """Readings from a JSON file shaped like data/sample/ground_truth.json:
+    {"reader": "...", "sheets": [{"sheet_index": i, "reading": {...SheetReading...}}]}."""
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        entries = {int(e["sheet_index"]): dict(e["reading"]) for e in data.get("sheets", [])}
+        names = {r["reader"] for r in entries.values() if r.get("reader")}
+        # top-level "reader", else the per-sheet reader if they all agree, else "import"
+        self.name: str = data.get("reader") or (names.pop() if len(names) == 1 else "import")
+        self._readings = {i: SheetReading.model_validate({"reader": self.name, **r})
+                          for i, r in entries.items()}
+
+    def read(self, sheet: SheetImages, spec: ExamSpec) -> SheetReading:
+        try:
+            return self._readings[sheet.sheet_index].model_copy(deep=True)
+        except KeyError:
+            raise LookupError(f"{self.path}: no reading for sheet_index {sheet.sheet_index}") from None
+
+
+def save_readings(path: str | Path, readings: Iterable[tuple[int, SheetReading]], *,
+                  reader: str | None = None, source: str | None = None) -> None:
+    """Write readings in the format ImportReader and scripts/eval_readings.py read."""
+    out: dict[str, Any] = {}
+    if source:
+        out["source"] = source
+    if reader:
+        out["reader"] = reader
+    out["sheets"] = [{"sheet_index": i, "reading": r.model_dump(mode="json")} for i, r in readings]
+    Path(path).write_text(json.dumps(out, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+
+
+# ------------------------------------------------------------------ factory and batch
+
 def build_reader(spec_str: str) -> Reader:
-    """'claude:claude-sonnet-5-5' | 'import:path/to/readings.json' -> Reader"""
-    raise NotImplementedError
+    """'claude:claude-sonnet-5-5' | 'claude' | 'import:path/to/readings.json' -> Reader"""
+    kind, _, arg = spec_str.partition(":")
+    kind = kind.strip().lower()
+    if kind == "claude":
+        return ClaudeReader(model=arg.strip() or DEFAULT_MODEL)
+    if kind == "import":
+        if not arg:
+            raise ValueError("import reader needs a path: 'import:/path/to/readings.json'")
+        return ImportReader(arg)
+    raise ValueError(f"unknown reader {spec_str!r}; expected 'claude[:model]' or 'import:path'")
+
+
+def read_batch(reader: Reader, sheets: list[SheetImages], spec: ExamSpec, *,
+               poll_interval: float = 30.0, timeout: float | None = None) -> list[SheetReading]:
+    """Read many sheets, in input order. A ClaudeReader goes through the Message Batches API
+    (50% cheaper, asynchronous: usually minutes, up to 24 h); sheets whose batch request
+    fails are retried once with a normal request. Other readers just loop."""
+    if not isinstance(reader, ClaudeReader) or not sheets:
+        return [reader.read(s, spec) for s in sheets]
+
+    client = reader.client
+    by_id = {f"sheet-{s.sheet_index}": s for s in sheets}
+    if len(by_id) != len(sheets):
+        raise ValueError("duplicate sheet_index in sheets")
+    batch = client.messages.batches.create(requests=[
+        {"custom_id": cid, "params": reader.build_request(s, spec)} for cid, s in by_id.items()])
+    log.info("submitted batch %s with %d sheets", batch.id, len(sheets))
+
+    start = time.monotonic()
+    while batch.processing_status != "ended":
+        if timeout is not None and time.monotonic() - start > timeout:
+            raise TimeoutError(f"batch {batch.id} not finished after {timeout}s (still {batch.processing_status})")
+        reader._sleep(poll_interval)
+        batch = client.messages.batches.retrieve(batch.id)
+
+    got: dict[str, SheetReading] = {}
+    for item in client.messages.batches.results(batch.id):  # any order: key by custom_id
+        sheet = by_id.get(item.custom_id)
+        if sheet is None:
+            continue
+        if item.result.type == "succeeded":
+            try:
+                got[item.custom_id] = reader.parse_response(item.result.message, sheet, spec)
+            except RecognitionError as e:
+                log.warning("%s; retrying without batch", e)
+        else:
+            log.warning("batch %s: %s %s; retrying without batch", batch.id, item.custom_id, item.result.type)
+
+    return [got[cid] if cid in got else reader.read(s, spec) for cid, s in by_id.items()]

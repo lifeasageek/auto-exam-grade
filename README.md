@@ -6,7 +6,7 @@ lets you review and correct every grade in a web dashboard.
 ```
 PDF (one quiz, many students)
   -> ingest     render pages, turn upside-down scans upright, group pages per student
-  -> recognize  read ID, name and answers with Claude vision (never shown the key)
+  -> recognize  read ID, name and answers with Claude via the claude CLI (never shown the key)
   -> match      assign each sheet to a roster student (ID digits + Korean/English name)
   -> grade      normalize and compare with accepted answers; flag doubtful cases
   -> dashboard  review queue, student list, answer key editor, change history, CSV export
@@ -16,7 +16,7 @@ PDF (one quiz, many students)
 
 ```sh
 uv sync
-export ANTHROPIC_API_KEY=...        # for the Claude reader
+# recognition runs through the `claude` CLI on your Claude subscription (no API key)
 ```
 
 ## Inputs
@@ -43,7 +43,7 @@ uv run autograde serve            # http://127.0.0.1:8000
 Readers are pluggable (`--reader`, repeatable). With two readers, any
 disagreement is sent to review:
 
-- `claude:claude-sonnet-5-5` (default), `claude:claude-opus-5-5`, ...
+- `claude-code` (default): headless `claude -p` with structured output; `claude-code:opus` picks a model
 - `import:readings.json`: readings produced elsewhere (e.g. hand-labeled)
 
 A re-run of an exam that is already in the DB is refused unless `--replace`
