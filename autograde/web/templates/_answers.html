@@ -1,0 +1,113 @@
+{# Course "Answers" tab: per question of one date, the key and every distinct student answer.
+   Context: ab = app.course_answerbook ({"dates": [...], "cur": {...}}), course_id.
+   Buttons post to /api/answers/mark and /api/answer/{id}/add-to-key (app.js initAnswers),
+   then the tab is re-rendered in place. #}
+{% set VERDICT = {"correct": "Correct", "wrong": "Wrong", "partial": "Partial", "mixed": "Mixed"} %}
+{% if not ab %}
+<p class="empty">No date of this class is graded yet. Answers appear here once a date's PDF is synced.</p>
+{% else %}
+{% set cur = ab.cur %}
+<nav class="ab-dates chips" aria-label="Date">
+  {% for x in ab.dates %}
+  <a class="chip{% if x.session == cur.session %} is-cur{% endif %}" href="/course/{{ course_id }}/answers?date={{ x.session }}"
+     {% if x.session == cur.session %}aria-current="page"{% endif %}>
+    <span class="num">{{ x.session[5:] }}</span>
+    {% if x.close %}<span class="ab-n ab-n-close" title="{{ plural(x.close, 'wrong answer') }} close to the key">≈{{ x.close }}</span>{% endif %}
+    {% if x.mixed %}<span class="ab-n ab-n-mixed" title="{{ plural(x.mixed, 'answer') }} graded differently for different students">≠{{ x.mixed }}</span>{% endif %}
+    {% if x.open %}<span class="ab-n ab-n-open" title="{{ x.open }} to check">?{{ x.open }}</span>{% endif %}
+  </a>
+  {% endfor %}
+</nav>
+
+<div class="ab-tools">
+  <p class="ab-facts muted sm">
+    <b class="num">{{ cur.session }}</b> · {{ plural(cur.ab.questions|length, "question") }} · {{ plural(cur.ab.n, "answer") }}
+    · <span class="{{ 't-warn' if cur.ab.close else '' }}"><b class="num">{{ cur.ab.close }}</b> close to the key</span>
+    · <span class="{{ 't-part' if cur.ab.mixed else '' }}"><b class="num">{{ cur.ab.mixed }}</b> graded differently</span>
+    {% if cur.ab.n_here %}· <span class="key-here-txt"><b class="num">{{ cur.ab.n_here }}</b> key change{{ "" if cur.ab.n_here == 1 else "s" }} made here</span>{% endif %}
+    · <a href="/exam/{{ cur.exam_id }}/students">open the date</a>
+  </p>
+  <div class="chips" role="group" aria-label="Show answers">
+    <button type="button" class="chip" data-ab-show="" aria-pressed="true">All answers</button>
+    <button type="button" class="chip" data-ab-show="notcorrect" aria-pressed="false">Not correct</button>
+    <button type="button" class="chip chip-check" data-ab-show="close" aria-pressed="false">≈ Close to key &amp; mixed</button>
+  </div>
+</div>
+<p class="hint">Each row is one answer as written (case, spaces and a trailing period ignored), with the students who wrote it.
+  <span class="ab-badge ab-close">≈ close</span> a wrong answer that looks like the key;
+  <span class="ab-badge ab-v-mixed">Mixed</span> the same answer graded differently.
+  <span class="key-chip key-here">added here</span> a key answer added in the dashboard (not in <code>answer-key.md</code>).
+  Click a name to see that student's handwriting.</p>
+
+<div class="ab-list" data-exam="{{ cur.exam_id }}" data-date="{{ cur.session }}">
+{% for x in cur.ab.questions %}
+{% set q = x.q %}
+<section class="ab-q{% if not x.close and not x.mixed %} ab-q-calm{% endif %}" id="q-{{ q.id }}" aria-labelledby="abq-{{ q.id }}">
+  <header class="ab-q-head">
+    <h2 id="abq-{{ q.id }}">Q{{ q.id }}</h2>
+    {% if q.paper %}<span class="muted sm">{{ q.paper }}{% if q.source_label %} · {{ q.source_label }}{% endif %}</span>{% endif %}
+    <span class="muted sm">{{ q.type }} · {{ q.points|pts }} pt</span>
+    <span class="ab-q-counts sm">
+      <span class="t-ok">✓ {{ x.correct }}</span>
+      {% if x.partial %}<span class="t-part">◐ {{ x.partial }}</span>{% endif %}
+      <span class="t-bad">✗ {{ x.wrong }}</span>
+      {% if x.blank %}<span class="muted">blank {{ x.blank }}</span>{% endif %}
+      {% if x.open %}<span class="t-warn">? {{ x.open }}</span>{% endif %}
+    </span>
+    {% if x.n %}<span class="ab-bar" aria-hidden="true">
+      <span class="s-correct" style="flex: {{ x.correct }}"></span><span class="s-partial" style="flex: {{ x.partial }}"></span>
+      <span class="s-wrong" style="flex: {{ x.wrong }}"></span><span class="s-blank" style="flex: {{ x.blank }}"></span>
+    </span>{% endif %}
+  </header>
+  {% if q.prompt %}<p class="ab-prompt">{{ q.prompt }}</p>{% endif %}
+  {% if q.options %}<ul class="ab-options sm">{% for o in q.options %}<li>{{ o }}</li>{% endfor %}</ul>{% endif %}
+  <p class="ab-key"><span class="ab-key-label">Key</span>
+    {% for k in x.key_answers %}<span class="key-chip key-{{ k.origin }}"{% if k.origin == 'here' %} title="Added in the dashboard; not in answer-key.md"{% elif k.origin == 'removed' %} title="In answer-key.md, removed in the dashboard"{% endif %}>{{ k.text }}{% if k.origin == 'here' %}<span class="key-tag">added here</span>{% elif k.origin == 'removed' %}<span class="key-tag">removed here</span>{% endif %}</span>{% endfor %}
+    <a class="sm" href="/exam/{{ cur.exam_id }}/key#q-{{ q.id }}">edit key</a></p>
+
+  <table class="grid ab-groups">
+    <thead><tr><th>Grade</th><th>Answer</th><th class="r">#</th><th>Students</th><th><span class="sr">Actions</span></th></tr></thead>
+    <tbody>
+    {% for g in x.groups %}
+    <tr class="ab-g ab-gv-{{ g.verdict }}{% if g.close %} ab-g-close{% endif %}{% if g.blank %} ab-g-blank{% endif %}"
+        data-verdict="{{ g.verdict }}"{% if g.close or g.verdict == 'mixed' %} data-close{% endif %}>
+      <td class="nowrap">
+        <span class="ab-badge ab-v-{{ g.verdict }}">{{ VERDICT[g.verdict] }}</span>
+        {% if g.close %}<span class="ab-badge ab-close" title="Looks like the key{% if g.against %}: {{ (g.sim * 100)|round|int }}% like “{{ g.against }}”{% endif %}">≈ close</span>{% endif %}
+        {% if g.open %}<span class="count-check" title="{{ g.open }} still to check">? {{ g.open }}</span>{% endif %}
+      </td>
+      <td class="ab-text">
+        {% if g.blank %}<span class="muted">(blank)</span>{% else %}<span class="ab-written">{{ g.text }}</span>{% endif %}
+        {% if g.added_here %}<span class="key-chip key-here key-mini">added here</span>{% elif g.in_key and g.verdict != 'correct' %}<span class="muted sm">in the key</span>{% endif %}
+        {% if g.against and not g.in_key and g.verdict != 'correct' and g.sim >= 0.5 %}<div class="muted sm">{{ (g.sim * 100)|round|int }}% like “{{ g.against }}”</div>{% endif %}
+      </td>
+      <td class="r num">{{ g.n }}</td>
+      <td class="ab-who">
+        {% for r in g.rows %}<a class="ab-st ab-st-{{ r.kind }}{% if r.open %} ab-st-open{% endif %}" href="/exam/{{ cur.exam_id }}/review?aid={{ r.aid }}&amp;unresolved=0"
+           title="{{ r.name }}{% if r.student_id %} {{ r.student_id }}{% endif %}: {{ r.points|pts }}/{{ r.max|pts }}{% if r.overridden %} (set by hand){% endif %}{% if r.open %}, to check{% endif %}{% if r.text.strip() != g.text %} · wrote “{{ r.text }}”{% endif %}">{{ r.name }}{% if r.overridden %}<span class="ab-hand" aria-label="set by hand">✎</span>{% endif %}</a>{% endfor %}
+        {% if not g.blank %}<details class="ab-hw"><summary class="sm">handwriting</summary>
+          <div class="ab-hw-list">{% for r in g.rows %}<figure><img src="/img/answer/{{ r.aid }}?w=520" alt="Answer of {{ r.name }}" loading="lazy"><figcaption class="sm">{{ r.name }}</figcaption></figure>{% endfor %}</div>
+        </details>{% endif %}
+      </td>
+      <td class="ab-act">
+        {% if g.ids_not_correct and not g.blank %}
+        <button type="button" class="btn sm btn-correct-soft" data-ab-mark="correct" data-ids="{{ g.ids_not_correct|tojson|forceescape }}"
+                title="Give full points to every student who wrote this">✓ Mark {{ g.ids_not_correct|length }} correct</button>
+        {% endif %}
+        {% if not g.blank and not g.in_key and q.type != 'choice' %}
+        <button type="button" class="btn sm" data-ab-addkey="{{ g.rows[0].aid }}" data-text="{{ g.text }}" data-q="{{ q.id }}"
+                title="Accept this answer in the key: every answer to Q{{ q.id }} is regraded (points set by hand stay)">+ Add to key</button>
+        {% endif %}
+        {% if g.verdict != 'wrong' and g.ids_not_wrong %}
+        <button type="button" class="btn sm btn-ghost" data-ab-mark="wrong" data-ids="{{ g.ids_not_wrong|tojson|forceescape }}"
+                title="Give zero points to every student who wrote this">✗ Mark {{ g.ids_not_wrong|length }} wrong</button>
+        {% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endfor %}
+</div>
+{% endif %}

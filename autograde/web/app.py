@@ -40,6 +40,7 @@ from autograde.models import FLAGS, AnswerReading, ExamSpec, PageImage, Question
 
 from .auth import install as install_auth
 from .jobs import JobBusy, JobRunner, job_label
+from .answerbook import exam_answerbook
 from .pdfpages import course_pages, warm_ink_cache
 
 HERE = Path(__file__).parent
@@ -1212,13 +1213,37 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
         r = jobs.running()
         return r if r and r.get("course") == cid else None
 
-    def load_course(cid: str, ctab: str = "dates") -> dict[str, Any]:
+    def course_answerbook(s: Session, sessions: list[Any], date: str | None) -> dict[str, Any] | None:
+        """The Answers tab: every graded date (with its counts, for the date chips) and the
+        grouped answers of one date (`date`, else the latest graded one)."""
+        dates = []
+        for st in sessions:
+            if not (st.graded and st.exam_id):
+                continue
+            exam = s.get(Exam, st.exam_id)
+            if exam is None:
+                continue
+            src = s.get(dbm.ExamSource, exam.id)
+            try:
+                file_spec = ExamSpec.model_validate_json(src.key_json) if src and src.key_json else None
+            except ValueError:
+                file_spec = None
+            ab = exam_answerbook(ExamData(s, exam), file_spec)
+            dates.append({"session": st.session, "exam_id": exam.id, "kind": st.kind, "ab": ab,
+                          "close": ab["close"], "mixed": ab["mixed"], "open": ab["open"]})
+        if not dates:
+            return None
+        latest = next((x for x in reversed(dates) if x["ab"]["n"]), dates[-1])  # the newest with answers
+        cur = next((x for x in dates if x["session"] == date), latest)
+        return {"dates": dates, "cur": cur}
+
+    def load_course(cid: str, ctab: str = "dates", date: str | None = None) -> dict[str, Any]:
         """Template context for the course page (and its in-place fragment). ctab: "dates"
         (the sessions table), "students" (the gradebook) or "pages" (every PDF page)."""
         p = course_path(cid)
         missing = missing_files(p)
         ctx: dict[str, Any] = {"course_id": cid, "course_dir": p, "missing": missing, "cs": None,
-                               "error": None, "summary": None, "session_names": [], "ctab": ctab, "gb": None, "pp": None}
+                               "error": None, "summary": None, "session_names": [], "ctab": ctab, "gb": None, "pp": None, "ab": None}
         if "answer-key.md" not in missing:
             try:
                 cs = course_state(cid)
@@ -1226,6 +1251,8 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
                 with session() as s:
                     if ctab == "students":
                         ctx["gb"] = course_gradebook(s, cs.sessions)
+                    elif ctab == "answers":
+                        ctx["ab"] = course_answerbook(s, cs.sessions, date)
                     try:  # problem pages are listed on every tab
                         ctx["pp"] = course_pages(s, cs.sessions, p)
                     except Exception:  # noqa: BLE001 - the page list is extra; keep the page usable
@@ -1240,7 +1267,8 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
         ctx["job"] = {"key": key, "mode": "course", "course": cid, "state": job_state(key), "max_mb": MAX_UPLOAD >> 20,
                       "urls": {"job": f"{base}/job", "sync": f"{base}/sync", "upload": f"{base}/upload",
                                "assign": f"{base}/assign", "detect": f"{base}/detect",
-                               "body": f"/course/{cid}/body" + (f"?tab={ctab}" if ctab != "dates" else "")}}
+                               "body": f"/course/{cid}/body" + (f"?tab={ctab}" if ctab != "dates" else "")
+                               + (f"&date={ctx['ab']['cur']['session']}" if ctx.get("ab") else "")}}
         return ctx
 
     def start_course_job(cid: str, kind: str, work, sessions: list[str] | None = None,
@@ -1395,10 +1423,17 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
         ctx = load_course(course_id, "pages")
         return page(request, "course.html", exam=None, tab=None, **ctx)
 
+    @app.get("/course/{course_id}/answers", response_class=HTMLResponse)
+    def course_answers(request: Request, course_id: str, date: str | None = None):
+        """The course's Answers tab: per question of one date, the key and every distinct
+        student answer with who wrote it and its grade; wrong answers close to the key first."""
+        ctx = load_course(course_id, "answers", date)
+        return page(request, "course.html", exam=None, tab=None, **ctx)
+
     @app.get("/course/{course_id}/body")
-    def course_body(course_id: str, tab: str = "dates"):
+    def course_body(course_id: str, tab: str = "dates", date: str | None = None):
         """The course page's main content, for in-place refreshes."""
-        ctx = load_course(course_id, tab if tab in ("students", "pages") else "dates")
+        ctx = load_course(course_id, tab if tab in ("students", "pages", "answers") else "dates", date)
         return {"html": env.get_template("_course_body.html").render(ctx), "state": ctx["job"]["state"]}
 
     @app.get("/course/{course_id}/export.csv")
@@ -1800,16 +1835,44 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
         if status not in ("correct", "wrong"):
             raise HTTPException(400, "status must be 'correct' or 'wrong'")
         with session() as s:
-            a, sub, exam, spec, q = load_answer(s, aid)
-            if status == points_kind(a) and not a.points_overridden:
-                # agrees with the auto-grade: mark it checked without pinning the score,
-                # so a later key change can still regrade it
-                if a.status == "review":
-                    _mark_accepted(s, exam.id, a, True, f"confirmed {status}")
-            else:
-                _resolve(s, exam, a, a.max_points if status == "correct" else 0.0, f"marked {status}")
+            a, exam = mark_answer(s, aid, status)
             s.commit()
             return {"ok": True, "answer": answer_json(s, exam.id, a)}
+
+    def mark_answer(s: Session, aid: int, status: str, note: str = "") -> tuple[Answer, Exam]:
+        a, sub, exam, spec, q = load_answer(s, aid)
+        if status == points_kind(a) and not a.points_overridden:
+            # agrees with the auto-grade: mark it checked without pinning the score,
+            # so a later key change can still regrade it
+            if a.status == "review":
+                _mark_accepted(s, exam.id, a, True, f"confirmed {status}{note}")
+        else:
+            _resolve(s, exam, a, a.max_points if status == "correct" else 0.0, f"marked {status}{note}")
+        return a, exam
+
+    @app.post("/api/answers/mark")
+    async def act_mark_many(request: Request):
+        """Mark several answers correct or wrong at once (the Answers tab's group buttons).
+        JSON {"ids": [...], "status": "correct" | "wrong"}; all of one exam."""
+        data = await body(request)
+        status, ids = data.get("status"), data.get("ids")
+        if status not in ("correct", "wrong"):
+            raise HTTPException(400, "status must be 'correct' or 'wrong'")
+        if not isinstance(ids, list) or not ids or len(ids) > 2000 or \
+                not all(isinstance(x, int) and not isinstance(x, bool) for x in ids):
+            raise HTTPException(400, "ids must be a non-empty list of answer ids")
+        ids = list(dict.fromkeys(ids))
+        with session() as s:
+            exams = set()
+            for aid in ids:
+                a, exam = mark_answer(s, aid, status, f" (with {len(ids) - 1} other{'s' if len(ids) != 2 else ''})"
+                                      if len(ids) > 1 else "")
+                exams.add(exam.id)
+            if len(exams) > 1:
+                s.rollback()
+                raise HTTPException(400, "answers of more than one exam")
+            s.commit()
+        return {"ok": True, "marked": len(ids), "status": status}
 
     @app.post("/api/answer/{aid}/points")
     async def act_points(aid: int, request: Request):

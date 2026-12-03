@@ -1072,4 +1072,74 @@
     fromHash();
   }
   if (page === 'course') initPdfPages();
+
+  // ---------------------------------------------------------------- course Answers tab
+  // Group buttons mark every answer of a group, or add its text to the key; then the tab is
+  // re-rendered in place (scroll kept). The filter (#show=notcorrect|close) survives that.
+  function initAnswers() {
+    let show = '';
+    const applyShow = () => {
+      const body = $('#course-body');
+      if (!body) return;
+      body.classList.toggle('ab-show-notcorrect', show === 'notcorrect');
+      body.classList.toggle('ab-show-close', show === 'close');
+      $$('[data-ab-show]').forEach((c) => c.setAttribute('aria-pressed', String(c.dataset.abShow === show)));
+    };
+    const m = /(?:^#|&)show=(notcorrect|close)\b/.exec(location.hash);
+    if (m) show = m[1];
+
+    async function refresh() {
+      const box = $('#course-body');
+      const list = $('.ab-list');
+      if (!box || !list) { location.reload(); return; }
+      const url = `${location.pathname.replace(/\/answers$/, '')}/body?tab=answers&date=${encodeURIComponent(list.dataset.date)}`;
+      const y = window.scrollY;
+      const open = $$('details.ab-hw[open]').map((d) => d.closest('tr').querySelector('[data-ids], [data-ab-addkey]'))
+        .filter(Boolean).map((b) => b.dataset.ids || b.dataset.abAddkey);
+      const j = await request(url, { headers: { Accept: 'application/json' } });
+      box.innerHTML = j.html;
+      applyShow();
+      $$('.ab-g').forEach((tr) => {
+        const b = tr.querySelector('[data-ids], [data-ab-addkey]');
+        if (b && open.includes(b.dataset.ids || b.dataset.abAddkey)) { const d = tr.querySelector('details'); if (d) d.open = true; }
+      });
+      window.scrollTo(0, y);
+    }
+
+    document.addEventListener('click', async (e) => {
+      const c = e.target.closest('[data-ab-show]');
+      if (c) {
+        show = c.dataset.abShow;
+        history.replaceState(history.state, '', location.pathname + location.search + (show ? `#show=${show}` : ''));
+        applyShow();
+        return;
+      }
+      const mk = e.target.closest('[data-ab-mark]');
+      const ak = e.target.closest('[data-ab-addkey]');
+      if (!mk && !ak) return;
+      const btn = mk || ak;
+      btn.disabled = true;
+      try {
+        if (mk) {
+          const ids = JSON.parse(mk.dataset.ids);
+          const res = await post('/api/answers/mark', { ids, status: mk.dataset.abMark });
+          showFlash(`Marked ${res.marked} answer${res.marked === 1 ? '' : 's'} ${res.status}`, 'ok');
+        } else {
+          const q = ak.dataset.q;
+          if (!confirm(`Accept “${ak.dataset.text}” for Q${q}?\n\nIt is added to this date's key (in the dashboard, not answer-key.md) and every answer to Q${q} is regraded. Points set by hand stay.`)) {
+            btn.disabled = false;
+            return;
+          }
+          const res = await post(`/api/answer/${ak.dataset.abAddkey}/add-to-key`, {});
+          showFlash(describe('/add-to-key', res), 'ok');
+        }
+        await refresh();
+      } catch (err) {
+        btn.disabled = false;
+        showFlash(err.message, 'bad');
+      }
+    });
+    applyShow();
+  }
+  if (page === 'course') initAnswers();
 })();

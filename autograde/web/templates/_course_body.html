@@ -58,6 +58,7 @@
 <nav class="subtabs" aria-label="Course sections">
   <a href="/course/{{ course_id }}"{% if ctab == 'dates' %} aria-current="page"{% endif %}>Dates <span class="count num">{{ sm.sessions }}</span></a>
   <a href="/course/{{ course_id }}/students"{% if ctab == 'students' %} aria-current="page"{% endif %}>Students <span class="count num">{{ sm.roster }}</span></a>
+  <a href="/course/{{ course_id }}/answers"{% if ctab == 'answers' %} aria-current="page"{% endif %} title="Every student answer per question, next to the key">Answers</a>
   <a href="/course/{{ course_id }}/pages"{% if ctab == 'pages' %} aria-current="page"{% endif %}>PDF pages
     {% if pp and pp.issues %}<span class="count count-bad num" title="{{ plural(pp.issues|length, 'page') }} to look at">! {{ pp.issues|length }}</span>
     {% elif pp %}<span class="count num">{{ pp.total }}</span>{% endif %}</a>
@@ -66,6 +67,8 @@
 {% include "_gradebook.html" %}
 {% elif ctab == 'pages' %}
 {% include "_pdfpages.html" %}
+{% elif ctab == 'answers' %}
+{% include "_answers.html" %}
 {% else %}
 {% if pp and pp.issues %}
 <div class="checkline pp-alert">

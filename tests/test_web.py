@@ -1521,3 +1521,79 @@ def test_course_pdf_pages_all_clear(course):
     tabs = html.split('class="subtabs"')[1].split("</nav>")[0]
     assert f'<span class="count num">{len(seen)}</span>' in tabs
     assert 'class="checkline pp-alert"' not in client.get(f"/course/{COURSE}").text
+
+
+# ---------------------------------------------------------------- course Answers tab
+
+def test_answerbook_groups_close_and_mixed():
+    from autograde.models import QuestionSpec
+    from autograde.web.answerbook import question_groups
+    q = QuestionSpec(id="1", type="word", answers=["asynchronously", "async"])
+    fq = QuestionSpec(id="1", type="word", answers=["asynchronously", "sync-ish"])
+    subs = {i: types.SimpleNamespace(student_id=f"s{i}", sheet_index=i) for i in range(7)}
+
+    def ans(i, text, pts):
+        return types.SimpleNamespace(id=100 + i, submission_id=i, question="1", final_text=text, points=pts,
+                                     max_points=1.0, points_overridden=False, flags=[], status="correct" if pts else "wrong")
+    answers = [ans(0, "asynchronously", 1), ans(1, "Asynchronously.", 1), ans(2, "asyncronously", 0),
+               ans(3, "banana", 0), ans(4, "", 0), ans(5, "async", 1), ans(6, "async", 0)]
+    d = types.SimpleNamespace(answers=answers, sub_by_id=subs, name_of={f"s{i}": f"N{i}" for i in range(7)},
+                              is_open=lambda a: False)
+    x = question_groups(d, q, fq)
+    g = {gr["norm"]: gr for gr in x["groups"]}
+    assert g["asynchronously"]["n"] == 2 and g["asynchronously"]["verdict"] == "correct"  # case/period folded
+    assert g["asyncronously"]["close"] and not g["banana"]["close"] and g[""]["blank"]
+    assert g["async"]["verdict"] == "mixed" and g["async"]["ids_not_correct"] == [106] and g["async"]["added_here"]
+    order = [gr["norm"] for gr in x["groups"]]
+    assert order[0] == "asynchronously" and order.index("async") < order.index("asyncronously") < order.index("banana")
+    assert order[-1] == ""
+    assert [(k["text"], k["origin"]) for k in x["key_answers"]] == [
+        ("asynchronously", "file"), ("async", "here"), ("sync-ish", "removed")]
+    assert (x["correct"], x["wrong"], x["blank"], x["close"], x["mixed"]) == (3, 3, 1, 1, 1)
+
+
+def test_course_answers_tab_and_group_actions(course):
+    client, engine, fake = course
+    with _session(engine) as s:
+        ex = s.get(dbm.Exam, EID)
+        q1 = ex.spec.questions[0]
+        file_spec = ex.spec.model_copy(deep=True)
+        file_spec.questions[0].answers = file_spec.questions[0].answers[1:]  # the first was added here
+        s.add(dbm.ExamSource(exam_id=EID, course_id=COURSE, session=D1, key_json=file_spec.model_dump_json()))
+        wrong = [a for a in s.exec(select(dbm.Answer).where(dbm.Answer.question == q1.id))
+                 if s.get(dbm.Submission, a.submission_id).exam_id == EID and a.points == 0 and a.final_text.strip()]
+        target = wrong[0]
+        s.commit()
+        tid, ttext = target.id, target.final_text
+    r = client.get(f"/course/{COURSE}/answers")
+    assert r.status_code == 200
+    html = r.text
+    tabs = html.split('class="subtabs"')[1].split("</nav>")[0]
+    assert f'href="/course/{COURSE}/answers" aria-current="page"' in tabs
+    assert f'href="/course/{COURSE}/answers?date={D1}"' in html and 'class="ab-list"' in html
+    sec = html.split(f'id="q-{q1.id}"')[1].split("</section>")[0]
+    assert f'{q1.answers[0]}<span class="key-tag">added here</span>' in sec
+    assert f'href="/exam/{EID}/review?aid={tid}&amp;unresolved=0"' in sec and "data-ab-mark=\"correct\"" in sec
+    # mark the group of that wrong answer correct
+    with _session(engine) as s:
+        same = [a.id for a in s.exec(select(dbm.Answer).where(dbm.Answer.question == q1.id))
+                if s.get(dbm.Submission, a.submission_id).exam_id == EID
+                and grading.normalize_text(a.final_text) == grading.normalize_text(ttext) and a.points == 0]
+    res = client.post("/api/answers/mark", json={"ids": same, "status": "correct"}).json()
+    assert res == {"ok": True, "marked": len(same), "status": "correct"}
+    with _session(engine) as s:
+        assert all(s.get(dbm.Answer, i).points == s.get(dbm.Answer, i).max_points for i in same)
+        assert all(s.get(dbm.Answer, i).points_overridden for i in same)
+    body = client.get(f"/course/{COURSE}/body?tab=answers&date={D1}").json()["html"]
+    assert 'class="ab-list"' in body
+    # bad requests
+    assert client.post("/api/answers/mark", json={"ids": [], "status": "correct"}).status_code == 400
+    assert client.post("/api/answers/mark", json={"ids": [tid], "status": "maybe"}).status_code == 400
+    assert client.post("/api/answers/mark", json={"ids": [999999], "status": "wrong"}).status_code == 404
+
+
+def test_course_answers_tab_without_graded_dates(course):
+    client, engine, fake = course
+    for x in fake.state.sessions:
+        x.graded = False
+    assert "No date of this class is graded yet" in client.get(f"/course/{COURSE}/answers").text
