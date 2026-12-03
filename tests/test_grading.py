@@ -70,8 +70,8 @@ def test_accept_list_matched_answer():
 
 def test_case_sensitive():
     q = W("PoC", case_sensitive=True)
-    assert grade_text(q, "PoC").auto_correct
-    assert not grade_text(q, "poc").auto_correct
+    assert grade_text(q, "PoC").flags == []
+    assert grade_text(q, "poc").flags == ["typo"]  # case-only: typo policy, full marks
 
 
 def test_wrong_word():
@@ -88,14 +88,20 @@ def test_wrong_word():
     ("control-flw", "control flow"),
 ])
 def test_near_miss(text, answer):
+    """Small spelling errors: full marks under the typo policy, flagged 'typo'."""
     g = grade_text(W(answer), text)
-    assert g.auto_correct is False and g.points == 0
-    assert "near_miss" in g.flags and g.status == "review"
+    assert g.auto_correct is True and g.points == 1
+    assert g.flags == ["typo"] and g.status == "correct"
     assert g.matched_answer == answer
 
 
+def test_near_miss_beyond_typo_budget_goes_to_review():
+    g = grade_text(W("asynchronously"), "asincronosly")  # 3 edits: too many for a typo
+    assert g.auto_correct is False and "near_miss" in g.flags and g.status == "review"
+
+
 def test_near_miss_respects_distance():
-    assert "near_miss" not in grade_text(W("privilege"), "priviledge", near_miss_distance=0).flags
+    assert "near_miss" not in grade_text(W("asynchronously"), "asinkronosli").flags  # 5 edits
     assert "near_miss" not in grade_text(W("privilege"), "privacy").flags
 
 
@@ -265,9 +271,9 @@ def test_question_low_confidence_any_reader():
     assert "low_confidence" in g.flags and g.status == "review"
 
 
-def test_question_near_miss_review():
+def test_question_typo_full_marks():
     g = grade_question(W("privilege"), [AR("priviledge")])
-    assert g.flags == ["near_miss"] and g.status == "review"
+    assert g.flags == ["typo"] and g.status == "correct" and g.points == 1
 
 
 def test_flags_are_known_vocabulary():
@@ -394,8 +400,37 @@ def test_grade_sheet_label_forms(label):
     assert g.status == "correct" and "missing" not in g.flags, label
 
 
-def test_case_sensitive_case_only_difference_is_near_miss():
+def test_case_sensitive_case_only_difference_is_typo():
     g = grade_text(W("SPD", case_sensitive=True), "spd")
-    assert g.auto_correct is False and g.points == 0
-    assert "near_miss" in g.flags and g.status == "review" and g.matched_answer == "SPD"
+    assert g.auto_correct is True and g.points == 1
+    assert g.flags == ["typo"] and g.status == "correct" and g.matched_answer == "SPD"
     assert "near_miss" not in grade_text(W("SPD", case_sensitive=True), "xyz").flags
+
+
+def test_small_typo_gets_full_marks_with_typo_flag():
+    from autograde.grading import grade_text
+    from autograde.models import QuestionSpec
+    q = QuestionSpec(id="1", type="word", points=2, answers=["privilege"])
+    g = grade_text(q, "priviledge")
+    assert g.auto_correct and g.points == 2 and g.status == "correct" and g.flags == ["typo"]
+    q2 = QuestionSpec(id="2", type="word", answers=["control flow"])
+    assert grade_text(q2, "controll flow").flags == ["typo"]
+    assert grade_text(q2, "control flow").flags == []
+
+
+def test_short_answers_and_different_words_are_not_typos():
+    from autograde.grading import grade_text
+    from autograde.models import QuestionSpec
+    q = QuestionSpec(id="1", type="word", answers=["late", "asynchronously"])
+    assert not grade_text(q, "fate").auto_correct  # 4 letters: no typo budget
+    q2 = QuestionSpec(id="2", type="word", answers=["control flow"])
+    g = grade_text(q2, "context flow")  # 3 edits: a different answer
+    assert not g.auto_correct and "typo" not in g.flags
+
+
+def test_case_only_difference_on_case_sensitive_key_is_a_typo():
+    from autograde.grading import grade_text
+    from autograde.models import QuestionSpec
+    q = QuestionSpec(id="1", type="word", answers=["SPD"], case_sensitive=True)
+    g = grade_text(q, "spd")
+    assert g.auto_correct and g.flags == ["typo"]

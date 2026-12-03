@@ -161,6 +161,13 @@ def _word_match(q: QuestionSpec, text: str) -> str | None:
     return None
 
 
+def typo_budget(answer: str) -> int:
+    """Edits still counted as a typo of `answer`: 0 up to 4 letters, 1 up to 7, else 2.
+    Never applied when digits are involved ("CVE-2023" vs "CVE-2024")."""
+    n = len(word_forms(answer, False)[1])
+    return 0 if n <= 4 else 1 if n <= 7 else 2
+
+
 def _closest_word(q: QuestionSpec, text: str) -> tuple[str | None, int]:
     spaced, compact = word_forms(text, q.case_sensitive)
     best, best_d = None, 10**9
@@ -225,13 +232,20 @@ def _analyze(q: QuestionSpec, text: str, near_miss_distance: int) -> _Analysis:
     if matched is not None:
         return _Analysis(spaced, compact, True, matched)
     closest, d = _closest_word(q, text)
-    flags = ["near_miss"] if closest is not None and d <= near_miss_distance else []
-    if q.case_sensitive and not flags:
-        # differs only in case from a case-sensitive key ("spd" for "SPD"): the
-        # distance check above skips such short keys, so flag it explicitly
+    # Small spelling errors get full marks, marked "typo" so the dashboard shows it
+    # (course policy). The budget grows with the answer's length so a short answer
+    # cannot turn into a different word: "late" vs "fate" is not a typo.
+    has_digit = any(c.isdigit() for c in text + (closest or ""))
+    if closest is not None and not has_digit and d <= typo_budget(closest):
+        return _Analysis(spaced, compact, True, closest, ["typo"])
+    if q.case_sensitive:
+        # differs only in case from a case-sensitive key ("spd" for "SPD")
         ci = _word_match(q.model_copy(update={"case_sensitive": False}), text)
         if ci is not None:
-            closest, flags = ci, ["near_miss"]
+            return _Analysis(spaced, compact, True, ci, ["typo"])
+    # just past the typo budget: a human decides (one edit more than a typo allows)
+    near = closest is not None and d <= max(near_miss_distance, typo_budget(closest) + 1)
+    flags = ["near_miss"] if near else []
     if _other_language(q, text):
         flags.append("other_language")
     return _Analysis(spaced, compact, False, closest, flags)

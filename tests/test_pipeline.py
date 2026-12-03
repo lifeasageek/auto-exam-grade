@@ -99,7 +99,7 @@ EXPECTED = {
     1: ("2031-10003", [("review", ["other_language"], 0.0), ("wrong", [], 0.0),
                        ("correct", [], 1.0)]),
     2: ("2031-10002", [("wrong", ["blank"], 0.0), ("correct", [], 1.0),
-                       ("review", ["near_miss"], 0.0)]),
+                       ("correct", ["typo"], 1.0)]),  # small typo: full marks
 }
 EXPECTED_METHOD = {0: "id_exact", 1: "name_only", 2: "id_exact"}
 FLIPPED_PAGE = 1  # scanned upside down
@@ -238,7 +238,7 @@ def test_run_cli_output_and_db(env):
     res = run_cli(env)
     assert res.exit_code == 0, res.output
     assert res.output.splitlines() == [
-        f"{EXAM_ID}: 3 sheets, 3 matched, 0 unmatched, 3 answers to review",
+        f"{EXAM_ID}: 3 sheets, 3 matched, 0 unmatched, 2 answers to review",
         f"review: autograde serve --db {env['db']}",
     ]
 
@@ -347,7 +347,7 @@ def test_two_readers_disagree(env):
 
     res = run_cli(env, readers=[env["readings"], other])
     assert res.exit_code == 0, res.output
-    assert "3 sheets, 3 matched, 0 unmatched, 4 answers to review" in res.stdout
+    assert "3 sheets, 3 matched, 0 unmatched, 3 answers to review" in res.stdout
 
     engine = dbm.get_engine(env["db"])
     with Session(engine) as s:
@@ -418,7 +418,7 @@ def test_exam_and_roster_files(env):
                               "--db", str(env["db"]), "--work", str(env["work"])])
     assert res.exit_code == 0, res.output
     assert res.stdout.splitlines()[0] == \
-        "quiz-yaml-1: 3 sheets, 3 matched, 0 unmatched, 3 answers to review"
+        "quiz-yaml-1: 3 sheets, 3 matched, 0 unmatched, 2 answers to review"
 
     with Session(dbm.get_engine(env["db"])) as s:
         exam_row = s.get(dbm.Exam, "quiz-yaml-1")
@@ -462,7 +462,7 @@ def test_pipeline_run_direct(env):
     env["db"].parent.mkdir(parents=True)
     stats = run_pipeline(db_path=env["db"], spec=specs[SESSION], roster=roster, pdf=env["pdf"],
                          readers=[f"import:{env['readings']}"], work_dir=env["work"])
-    assert stats == {"sheets": 3, "matched": 3, "review": 3, "unmatched": 0}
+    assert stats == {"sheets": 3, "matched": 3, "review": 2, "unmatched": 0}
     with pytest.raises(ExamExists):
         run_pipeline(db_path=env["db"], spec=specs[SESSION], roster=roster, pdf=env["pdf"],
                      readers=[f"import:{env['readings']}"], work_dir=env["work"])

@@ -129,9 +129,10 @@ GradeStatus = Literal["correct", "wrong", "review"]
 #   unparseable      number/choice answer could not be parsed
 #   missing          question not found on the sheet
 #   other_language   wrong answer written in another language than the key (maybe a translation)
+#   typo             small spelling error, graded correct with full marks (informational)
 FLAGS = [
     "reader_disagree", "low_confidence", "blank", "near_miss", "hedged",
-    "crossed_out", "multiple_answers", "unparseable", "missing", "other_language",
+    "crossed_out", "multiple_answers", "unparseable", "missing", "other_language", "typo",
 ]
 # flags that force status "review" even if the auto-grade looks certain
 REVIEW_FLAGS = {"reader_disagree", "low_confidence", "near_miss", "hedged", "multiple_answers",
