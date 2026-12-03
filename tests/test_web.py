@@ -1405,3 +1405,119 @@ def test_course_gradebook_empty_and_single_pass(course, monkeypatch):
     finally:
         event.remove(engine, "before_cursor_execute", count)
     assert n["q"] <= 6, n
+
+
+# ---------------------------------------------------------------- course PDF pages tab
+
+@pytest.fixture()
+def pdfpages(course):
+    """The demo date read from two invented PDFs (a.pdf: 3 pages, b.pdf: the rest): sheet 2 is
+    blank, sheet 4 has no student (no ID or name written), sheet 6 is a doubtful match."""
+    client, engine, fake = course
+    with _session(engine) as s:
+        subs = list(s.exec(select(dbm.Submission).where(dbm.Submission.exam_id == EID)
+                           .order_by(dbm.Submission.sheet_index)))
+        for sub in subs:  # the demo pages all say pdf_page 0; give them their place in the PDF
+            pages = json.loads(sub.pages_json)
+            for pg in pages:
+                pg["pdf_page"] = sub.sheet_index
+            sub.pages_json = json.dumps(pages)
+            s.add(sub)
+        blank, nobody, weak = subs[1], subs[3], subs[5]
+        blank.readings_json = json.dumps([{"reader": "t", "student_id_text": "", "name_text": "",
+                                           "answers": [{"question": "1", "text": "", "blank": True}]}])
+        nobody.readings_json = json.dumps([{"reader": "t", "student_id_text": "", "name_text": "",
+                                            "answers": [{"question": "1", "text": "42", "blank": False}]}])
+        nobody.student_id = None
+        nobody.match_json = json.dumps({"method": "unmatched", "flags": []})
+        weak.match_json = json.dumps({"student_id": weak.student_id, "method": "name", "flags": ["low_score"]})
+        s.add(dbm.ExamSource(exam_id=EID, course_id=COURSE, session=D1, sources_json=json.dumps(
+            [{"name": "b.pdf", "sha256": "bb", "size": 1}, {"name": "a.pdf", "sha256": "aa", "size": 1}])))
+        s.add(dbm.PdfHash(path="/x/a.pdf", size=1, mtime_ns=1, sha256="aa", pages=3))
+        s.add(dbm.PdfHash(path="/x/b.pdf", size=1, mtime_ns=1, sha256="bb", pages=len(subs) - 3))
+        ids = {"blank": blank.id, "nobody": nobody.id, "weak": weak.id, "n": len(subs)}
+        s.commit()
+    return client, engine, ids
+
+
+def test_course_pages_split_combined_pdf_and_find_problem_pages(pdfpages):
+    from autograde.web.pdfpages import course_pages
+    client, engine, ids = pdfpages
+    st = types.SimpleNamespace(graded=True, exam_id=EID, session=D1)
+    with _session(engine) as s:
+        pp = course_pages(s, [st, types.SimpleNamespace(graded=False, exam_id=None, session=D3)], None)
+    assert [(f["name"], len(f["pages"])) for f in pp["pdfs"]] == [("a.pdf", 3), ("b.pdf", ids["n"] - 3)]
+    assert [p["page"] for p in pp["pdfs"][1]["pages"]] == list(range(1, ids["n"] - 2))
+    got = {(i["pdf"], i["page"]): (i["status"], i["sub_id"]) for i in pp["issues"]}
+    mine = {("a.pdf", 2): ("empty", ids["blank"]), ("b.pdf", 1): ("nostudent", ids["nobody"]),
+            ("b.pdf", 3): ("match", ids["weak"])}
+    assert {k: got[k] for k in mine if k in got} == mine
+    # the demo's own problem sheets: one unmatched, one duplicate/flagged match
+    with _session(engine) as s:
+        demo_unmatched = [x.id for x in s.exec(select(dbm.Submission).where(
+            dbm.Submission.exam_id == EID, dbm.Submission.student_id == None)) if x.id != ids["nobody"]]  # noqa: E711
+    rest = {k: v for k, v in got.items() if k not in mine}
+    assert sorted(v[1] for v in rest.values() if v[0] == "nostudent") == sorted(demo_unmatched)
+    assert pp["counts"]["empty"] == 1 and pp["total"] == ids["n"]
+    assert pp["counts"]["nostudent"] == 1 + len(demo_unmatched)
+    nobody = next(i for i in pp["issues"] if i["status"] == "nostudent")
+    assert nobody["reasons"] == ["no student ID or name was read"]
+
+
+def test_course_pages_ink_marks_an_empty_page(pdfpages, tmp_path):
+    from autograde.web.pdfpages import course_pages
+    client, engine, ids = pdfpages
+    white = tmp_path / "white.png"
+    Image.new("L", (400, 560), 250).save(white)
+    with _session(engine) as s:
+        sub = s.get(dbm.Submission, ids["weak"])
+        pages = json.loads(sub.pages_json)
+        pages[0]["path"] = str(white)
+        sub.pages_json = json.dumps(pages)
+        s.add(sub)
+        s.commit()
+        pp = course_pages(s, [types.SimpleNamespace(graded=True, exam_id=EID, session=D1)], None)
+    i = next(i for i in pp["issues"] if i["sub_id"] == ids["weak"])
+    assert i["status"] == "empty" and i["reasons"] == ["almost no ink on the page"] and i["ink"] == 0.0
+
+
+def test_course_pdf_pages_tab_and_dates_alert(pdfpages):
+    client, engine, ids = pdfpages
+    r = client.get(f"/course/{COURSE}/pages")
+    assert r.status_code == 200
+    html = r.text
+    tabs = html.split('class="subtabs"')[1].split("</nav>")[0]
+    n_issues = html.split('id="pp-issues-h"')[1].split('class="count">')[1].split("<")[0]
+    assert f'href="/course/{COURSE}/pages" aria-current="page"' in tabs and f"! {n_issues}" in tabs
+    issues = html.split('class="grid pp-issue-table"')[1].split("</table>")[0]
+    assert issues.index("a.pdf") < issues.index("b.pdf") and "p. 2" in issues and "Empty page" in issues
+    assert f'data-pp-open="{EID}:b.pdf:1"' in issues and f'href="/exam/{EID}/students?s={ids["nobody"]}">Assign student' in issues
+    assert html.count('class="pp-tile') == ids["n"] and 'id="pp-viewer"' in html
+    assert f'data-src="/img/sheet/{ids["blank"]}/0"' in html
+    assert client.get(f"/img/sheet/{ids['blank']}/0?w=220").status_code == 200
+    # the Dates tab names the pages and links into the viewer
+    d = client.get(f"/course/{COURSE}").text
+    alert = d.split('class="checkline pp-alert"')[1].split("</div>")[0]
+    assert f"{n_issues} PDF pages to look at" in alert and f'/course/{COURSE}/pages#p={EID}:a.pdf:2' in alert
+    assert "no student" in alert and "empty page" in alert
+    body = client.get(f"/course/{COURSE}/body?tab=pages").json()["html"]
+    assert 'id="pp-viewer"' in body
+
+
+def test_course_pdf_pages_all_clear(course):
+    client, engine, fake = course
+    with _session(engine) as s:  # every demo sheet confirmed by hand, one sheet per student
+        seen = set()
+        for sub in s.exec(select(dbm.Submission).where(dbm.Submission.exam_id == EID)):
+            if not sub.student_id or sub.student_id in seen:
+                s.delete(sub)
+                continue
+            seen.add(sub.student_id)
+            sub.match_json = json.dumps({"student_id": sub.student_id, "method": "manual", "flags": []})
+            s.add(sub)
+        s.commit()
+    html = client.get(f"/course/{COURSE}/pages").text
+    assert "every page belongs to a student" in html and 'class="grid pp-issue-table"' not in html
+    tabs = html.split('class="subtabs"')[1].split("</nav>")[0]
+    assert f'<span class="count num">{len(seen)}</span>' in tabs
+    assert 'class="checkline pp-alert"' not in client.get(f"/course/{COURSE}").text

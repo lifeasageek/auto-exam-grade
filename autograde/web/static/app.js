@@ -966,4 +966,110 @@
     apply();
   }
   if (page === 'course') initGradebook();
+
+  // ---------------------------------------------------------------- course PDF pages tab
+  // Tiles carry everything the viewer shows (data-*). The viewer steps through the tiles of one
+  // PDF (section[data-pp-pdf]) in page order; #p=<exam>:<pdf>:<page> opens it at that page.
+  function initPdfPages() {
+    let tiles = [];
+    let at = -1;
+    let pdfKey = '';
+    const dlg = () => $('#pp-viewer');
+    const v = (name) => $(`[data-v="${name}"]`, dlg());
+
+    function show(i) {
+      if (i < 0 || i >= tiles.length) return;
+      at = i;
+      const b = tiles[i];
+      const d = b.dataset;
+      const pdf = pdfKey.split(':').slice(1).join(':');
+      v('pdf').textContent = pdf;
+      v('page').textContent = d.ppPage;
+      v('count').textContent = $$('[data-pp-page]', b.closest('[data-pp-pdf]')).slice(-1)[0].dataset.ppPage;
+      const badge = v('badge');
+      badge.textContent = d.statusText || '';
+      badge.className = 'pp-badge' + (d.status && d.status !== 'ok' ? ` pp-b-${d.status}` : '');
+      v('who').textContent = d.who || (d.status === 'ok' ? '' : (d.header ? `read: “${d.header}”` : ''));
+      v('why').textContent = d.reasons ? `${d.statusText}: ${d.reasons}` : '';
+      v('open').href = d.sheetUrl;
+      v('open').textContent = d.status === 'nostudent' ? 'Assign student' : 'Open sheet';
+      const img = v('img');
+      img.src = `${d.src}?w=1400`;
+      img.alt = `Page ${d.ppPage} of ${pdf}`;
+      $$('[data-pp-step]', dlg()).forEach((s) => { s.disabled = !tiles[i + parseInt(s.dataset.ppStep, 10)]; });
+      // nearby pages, so a page can be read in its place in the PDF
+      const strip = $('.pp-v-strip', dlg());
+      strip.textContent = '';
+      for (let k = Math.max(0, i - 3); k <= Math.min(tiles.length - 1, i + 3); k++) {
+        const t = tiles[k].dataset;
+        const li = document.createElement('li');
+        li.className = `pp-st-${t.status}`;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.dataset.ppGo = String(k);
+        if (k === i) btn.setAttribute('aria-current', 'true');
+        btn.title = `Page ${t.ppPage}${t.statusText ? ' · ' + t.statusText : ''}${t.who ? ' · ' + t.who : ''}`;
+        const im = document.createElement('img');
+        im.src = `${t.src}?w=120`;
+        im.alt = '';
+        const cap = document.createElement('span');
+        cap.textContent = `p. ${t.ppPage}`;
+        btn.append(im, cap);
+        li.append(btn);
+        strip.append(li);
+      }
+      history.replaceState(history.state, '', `${location.pathname}${location.search}#p=${encodeURIComponent(pdfKey)}:${d.ppPage}`);
+    }
+
+    function open(key, page) {
+      const sec = $$('[data-pp-pdf]').find((s) => s.dataset.ppPdf === key);
+      if (!sec || !dlg()) return false;
+      pdfKey = key;
+      tiles = $$('[data-pp-page]', sec);
+      const i = tiles.findIndex((t) => t.dataset.ppPage === String(page));
+      if (i < 0) return false;
+      if (!dlg().open) dlg().showModal();
+      show(i);
+      return true;
+    }
+
+    document.addEventListener('click', (e) => {
+      const t = e.target.closest('[data-pp-page]');
+      if (t) { open(t.closest('[data-pp-pdf]').dataset.ppPdf, t.dataset.ppPage); return; }
+      const o = e.target.closest('[data-pp-open]');
+      if (o) {
+        const parts = o.dataset.ppOpen.split(':');
+        open(parts.slice(0, -1).join(':'), parts[parts.length - 1]);
+        return;
+      }
+      const s = e.target.closest('[data-pp-step]');
+      if (s) { show(at + parseInt(s.dataset.ppStep, 10)); return; }
+      const g = e.target.closest('[data-pp-go]');
+      if (g) { show(parseInt(g.dataset.ppGo, 10)); return; }
+      if (e.target.closest('#pp-viewer [data-close]')) { dlg().close(); return; }
+      if (e.target === dlg()) dlg().close(); // backdrop click
+      const c = e.target.closest('[data-pp-show]');
+      if (c) {
+        $$('[data-pp-show]').forEach((x) => x.setAttribute('aria-pressed', String(x === c)));
+        const body = $('#course-body');
+        if (body) body.classList.toggle('pp-only-issues', c.dataset.ppShow === 'issues');
+      }
+    });
+    document.addEventListener('keydown', (e) => {
+      const d = dlg();
+      if (!d || !d.open) return;
+      if (e.key === 'ArrowLeft') { show(at - 1); e.preventDefault(); }
+      else if (e.key === 'ArrowRight') { show(at + 1); e.preventDefault(); }
+    });
+    document.addEventListener('close', (e) => {
+      if (e.target === dlg()) history.replaceState(history.state, '', location.pathname + location.search);
+    }, true);
+    const fromHash = () => {
+      const m = /^#p=(.+):(\d+)$/.exec(location.hash);
+      if (m) open(decodeURIComponent(m[1]), m[2]);
+    };
+    window.addEventListener('hashchange', fromHash);
+    fromHash();
+  }
+  if (page === 'course') initPdfPages();
 })();

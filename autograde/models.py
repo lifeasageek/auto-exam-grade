@@ -67,6 +67,7 @@ class PageImage(BaseModel):
     rotation_confidence: Literal["high", "low"] = "high"
     width: int
     height: int
+    ink: float | None = None  # fraction of the page that is ink (ingest's measure); None: not measured
 
 
 class SheetImages(BaseModel):

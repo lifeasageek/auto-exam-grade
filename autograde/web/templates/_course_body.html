@@ -56,12 +56,25 @@
 
 {% if cs %}
 <nav class="subtabs" aria-label="Course sections">
-  <a href="/course/{{ course_id }}"{% if ctab != 'students' %} aria-current="page"{% endif %}>Dates <span class="count num">{{ sm.sessions }}</span></a>
+  <a href="/course/{{ course_id }}"{% if ctab == 'dates' %} aria-current="page"{% endif %}>Dates <span class="count num">{{ sm.sessions }}</span></a>
   <a href="/course/{{ course_id }}/students"{% if ctab == 'students' %} aria-current="page"{% endif %}>Students <span class="count num">{{ sm.roster }}</span></a>
+  <a href="/course/{{ course_id }}/pages"{% if ctab == 'pages' %} aria-current="page"{% endif %}>PDF pages
+    {% if pp and pp.issues %}<span class="count count-bad num" title="{{ plural(pp.issues|length, 'page') }} to look at">! {{ pp.issues|length }}</span>
+    {% elif pp %}<span class="count num">{{ pp.total }}</span>{% endif %}</a>
 </nav>
 {% if ctab == 'students' %}
 {% include "_gradebook.html" %}
+{% elif ctab == 'pages' %}
+{% include "_pdfpages.html" %}
 {% else %}
+{% if pp and pp.issues %}
+<div class="checkline pp-alert">
+  <p class="checkline-main"><span class="ico bad" aria-hidden="true">!</span><span>{{ plural(pp.issues|length, "PDF page") }} to look at:
+    {% for i in pp.issues[:4] %}<a href="/course/{{ course_id }}/pages#p={{ i.exam_id|urlencode }}:{{ i.pdf|urlencode }}:{{ i.page }}"><code>{{ i.pdf }}</code> p.&nbsp;{{ i.page }}</a>
+      <span class="muted">({{ i.session }}, {{ {"empty": "empty page", "nostudent": "no student", "match": "check match"}[i.status] }})</span>{% if not loop.last %}, {% endif %}{% endfor %}{% if pp.issues|length > 4 %} and {{ pp.issues|length - 4 }} more{% endif %}</span></p>
+  <a class="btn" href="/course/{{ course_id }}/pages">View PDF pages</a>
+</div>
+{% endif %}
 {% if sm.pending %}
 <div class="checkline pending">
   <p class="checkline-main"><span class="ico" aria-hidden="true">⟳</span><span>Changes in the folder wait for a sync</span></p>

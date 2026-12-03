@@ -1,0 +1,95 @@
+{# Course "PDF pages" tab: every page of the graded PDFs in PDF order. Context: pp = pdfpages.course_pages.
+   The viewer (app.js initPdfPages) steps through the tiles of one PDF; it reads everything from the tiles' data-*. #}
+{% set ST = {"empty": "Empty page", "nostudent": "No student", "match": "Check match", "ok": ""} %}
+{% if not pp or not pp.pdfs %}
+<p class="empty">No date of this class is graded yet. Pages appear here once a date's PDF is synced.</p>
+{% else %}
+<div class="pp-tools">
+  <p class="pp-facts muted sm">
+    <span><b class="num">{{ pp.total }}</b> pages in <b class="num">{{ pp.pdfs|length }}</b> PDF{{ "" if pp.pdfs|length == 1 else "s" }}</span>
+    <span class="{{ 't-bad' if pp.counts.nostudent else '' }}"><b class="num">{{ pp.counts.nostudent }}</b> without a student</span>
+    <span class="{{ 't-warn' if pp.counts.empty else '' }}"><b class="num">{{ pp.counts.empty }}</b> empty</span>
+    <span class="{{ 't-warn' if pp.counts.match else '' }}"><b class="num">{{ pp.counts.match }}</b> doubtful match{{ "" if pp.counts.match == 1 else "es" }}</span>
+  </p>
+  <div class="chips" role="group" aria-label="Show pages">
+    <button type="button" class="chip" data-pp-show="" aria-pressed="true">All pages</button>
+    <button type="button" class="chip chip-check" data-pp-show="issues" aria-pressed="false"><span aria-hidden="true">!</span> Only pages to look at <span class="num">{{ pp.issues|length }}</span></button>
+  </div>
+</div>
+
+{% if pp.issues %}
+<section class="pp-issues" aria-labelledby="pp-issues-h">
+  <h2 id="pp-issues-h">Pages to look at <span class="count">{{ pp.issues|length }}</span></h2>
+  <table class="grid pp-issue-table">
+    <thead><tr><th>PDF</th><th class="r">Page</th><th>Date</th><th>Problem</th><th><span class="sr">Actions</span></th></tr></thead>
+    <tbody>
+    {% for i in pp.issues %}
+    <tr class="pp-st-{{ i.status }}">
+      <td><code>{{ i.pdf }}</code></td>
+      <td class="r num nowrap">p. {{ i.page }}</td>
+      <td class="num nowrap">{{ i.session }}</td>
+      <td><span class="pp-badge pp-b-{{ i.status }}">{{ ST[i.status] }}</span>
+        {% if i.status == 'match' %}<span class="sm">{{ i.name }} ({{ i.student_id }})</span>{% endif %}
+        <span class="muted sm">{{ i.reasons|join("; ") }}</span></td>
+      <td class="nowrap">
+        <button type="button" class="btn sm" data-pp-open="{{ i.exam_id }}:{{ i.pdf }}:{{ i.page }}">View in PDF</button>
+        <a class="btn sm" href="/exam/{{ i.exam_id }}/students?s={{ i.sub_id }}">{{ "Assign student" if i.status == 'nostudent' else "Open sheet" }}</a>
+      </td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% else %}
+<div class="checkline all-clear">
+  <p class="checkline-main"><span class="ico ok" aria-hidden="true">✓</span><span>No empty pages, and every page belongs to a student</span></p>
+</div>
+{% endif %}
+
+<p class="hint">Pages in the order they are in the PDF file. Click a page to view it large; <kbd>←</kbd> <kbd>→</kbd> step to the pages before and after it.</p>
+{% for f in pp.pdfs %}
+<section class="pp-pdf" data-pp-pdf="{{ f.exam_id }}:{{ f.name }}" aria-label="{{ f.name }}">
+  <h2 class="pp-pdf-h"><code>{{ f.name }}</code> <span class="muted">→</span> <a href="/exam/{{ f.exam_id }}/students" class="num">{{ f.session }}</a>
+    <span class="count">{{ plural(f.pages|length, "page") }}</span></h2>
+  <ol class="pp-grid">
+    {% for g in f.pages %}
+    <li class="pp-tile pp-st-{{ g.status }}"{% if g.status == 'ok' %} data-pp-ok{% endif %}>
+      <button type="button" class="pp-thumb" data-pp-page="{{ g.page }}"
+              data-src="/img/sheet/{{ g.sub_id }}/{{ g.sheet_page }}" data-sheet-url="/exam/{{ f.exam_id }}/students?s={{ g.sub_id }}"
+              data-status="{{ g.status }}" data-status-text="{{ ST[g.status] }}" data-reasons="{{ g.reasons|join('; ') }}"
+              data-who="{% if g.student_id %}{{ g.name }} ({{ g.student_id }}){% endif %}" data-header="{{ g.header }}"
+              data-sheet="{{ g.sheet }}{% if g.of_sheet > 1 %} · page {{ g.sheet_page + 1 }} of {{ g.of_sheet }}{% endif %}"
+              aria-label="Page {{ g.page }}: {% if g.status != 'ok' %}{{ ST[g.status] }}{% if g.student_id %}, {% endif %}{% endif %}{% if g.student_id %}{{ g.name }} {{ g.student_id }}{% endif %}">
+        <img src="/img/sheet/{{ g.sub_id }}/{{ g.sheet_page }}?w=220" alt="" loading="lazy" width="110" height="156">
+      </button>
+      <div class="pp-cap">
+        <span class="pp-no num">p. {{ g.page }}</span>
+        {% if g.status != 'ok' %}<span class="pp-badge pp-b-{{ g.status }}">{{ ST[g.status] }}</span>{% endif %}
+        {% if g.student_id %}<span class="pp-who">{{ g.name }}<span class="muted num"> {{ g.student_id }}</span></span>
+        {% elif g.sheet_page %}<span class="pp-who muted">sheet {{ g.sheet }}, page {{ g.sheet_page + 1 }}</span>{% endif %}
+      </div>
+    </li>
+    {% endfor %}
+  </ol>
+</section>
+{% endfor %}
+
+<dialog id="pp-viewer" class="pp-viewer" aria-labelledby="pp-v-title">
+  <div class="pp-v-head">
+    <h2 id="pp-v-title"><code data-v="pdf"></code> · page <span class="num" data-v="page"></span> <span class="muted">of <span class="num" data-v="count"></span></span></h2>
+    <span class="pp-badge" data-v="badge"></span>
+    <span class="pp-v-who" data-v="who"></span>
+    <div class="pp-v-nav">
+      <button type="button" class="btn sm" data-pp-step="-1" aria-label="Previous page" title="Previous page (←)">← Prev</button>
+      <button type="button" class="btn sm" data-pp-step="1" aria-label="Next page" title="Next page (→)">Next →</button>
+      <a class="btn sm" data-v="open" href="#">Open sheet</a>
+      <button type="button" class="btn sm" data-close aria-label="Close viewer" title="Close (Esc)">✕</button>
+    </div>
+  </div>
+  <p class="pp-v-why sm" data-v="why"></p>
+  <div class="pp-v-body">
+    <img data-v="img" alt="">
+  </div>
+  <ol class="pp-v-strip" aria-label="Nearby pages"></ol>
+</dialog>
+{% endif %}

@@ -200,7 +200,7 @@ def ingest_pdf(pdf_path: str | Path, out_dir: str | Path, pages_per_student: int
             pages.append(PageImage(
                 pdf_page=i, path=str(path), rotation=orient.rotation,
                 rotation_confidence="high" if orient.confident else "low",
-                width=img.width, height=img.height,
+                width=img.width, height=img.height, ink=round(orient.ink_frac, 6),
             ))
             if on_page:
                 on_page(i + 1, total)

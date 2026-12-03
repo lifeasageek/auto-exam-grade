@@ -40,6 +40,7 @@ from autograde.models import FLAGS, AnswerReading, ExamSpec, PageImage, Question
 
 from .auth import install as install_auth
 from .jobs import JobBusy, JobRunner, job_label
+from .pdfpages import course_pages, warm_ink_cache
 
 HERE = Path(__file__).parent
 log = logging.getLogger(__name__)
@@ -1115,6 +1116,8 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
     root = Path(input_root if input_root is not None else DEFAULT_INPUT_ROOT)
     app = FastAPI(title="autograde review")
     install_auth(app, str(db_path))  # no-op unless a dashboard password is configured
+    import threading
+    threading.Thread(target=warm_ink_cache, args=(db_path,), name="ink-warmup", daemon=True).start()
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
     templates = Jinja2Templates(directory=HERE / "templates")
     env = templates.env
@@ -1211,18 +1214,22 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
 
     def load_course(cid: str, ctab: str = "dates") -> dict[str, Any]:
         """Template context for the course page (and its in-place fragment). ctab: "dates"
-        (the sessions table) or "students" (the gradebook)."""
+        (the sessions table), "students" (the gradebook) or "pages" (every PDF page)."""
         p = course_path(cid)
         missing = missing_files(p)
         ctx: dict[str, Any] = {"course_id": cid, "course_dir": p, "missing": missing, "cs": None,
-                               "error": None, "summary": None, "session_names": [], "ctab": ctab, "gb": None}
+                               "error": None, "summary": None, "session_names": [], "ctab": ctab, "gb": None, "pp": None}
         if "answer-key.md" not in missing:
             try:
                 cs = course_state(cid)
                 ctx.update(cs=cs, summary=course_summary(cs), session_names=[x.session for x in cs.sessions])
-                if ctab == "students":
-                    with session() as s:
+                with session() as s:
+                    if ctab == "students":
                         ctx["gb"] = course_gradebook(s, cs.sessions)
+                    try:  # problem pages are listed on every tab
+                        ctx["pp"] = course_pages(s, cs.sessions, p)
+                    except Exception:  # noqa: BLE001 - the page list is extra; keep the page usable
+                        log.exception("course_pages(%s) failed", cid)
             except HTTPException as e:
                 ctx["error"] = e.detail
             except Exception as e:  # noqa: BLE001 - show it on the page
@@ -1233,7 +1240,7 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
         ctx["job"] = {"key": key, "mode": "course", "course": cid, "state": job_state(key), "max_mb": MAX_UPLOAD >> 20,
                       "urls": {"job": f"{base}/job", "sync": f"{base}/sync", "upload": f"{base}/upload",
                                "assign": f"{base}/assign", "detect": f"{base}/detect",
-                               "body": f"/course/{cid}/body" + ("?tab=students" if ctab == "students" else "")}}
+                               "body": f"/course/{cid}/body" + (f"?tab={ctab}" if ctab != "dates" else "")}}
         return ctx
 
     def start_course_job(cid: str, kind: str, work, sessions: list[str] | None = None,
@@ -1381,10 +1388,17 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
         ctx = load_course(course_id, "students")
         return page(request, "course.html", exam=None, tab=None, **ctx)
 
+    @app.get("/course/{course_id}/pages", response_class=HTMLResponse)
+    def course_pdf_pages(request: Request, course_id: str):
+        """The course's PDF pages tab: every page of the graded PDFs in order, with empty
+        pages and pages without a student marked, and a viewer to step through them."""
+        ctx = load_course(course_id, "pages")
+        return page(request, "course.html", exam=None, tab=None, **ctx)
+
     @app.get("/course/{course_id}/body")
     def course_body(course_id: str, tab: str = "dates"):
         """The course page's main content, for in-place refreshes."""
-        ctx = load_course(course_id, "students" if tab == "students" else "dates")
+        ctx = load_course(course_id, tab if tab in ("students", "pages") else "dates")
         return {"html": env.get_template("_course_body.html").render(ctx), "state": ctx["job"]["state"]}
 
     @app.get("/course/{course_id}/export.csv")
