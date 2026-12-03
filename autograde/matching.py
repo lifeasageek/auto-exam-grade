@@ -236,10 +236,13 @@ def match_students(sheet_readings: list[list[SheetReading]],
         candidates = [(roster[j].student_id, round(score[i][j], 4)) for j in ranked[:3]]
         j = assign[i]
         flags: list[str] = []
+        contested = top_of[i] is not None and len(strong_fans.get(top_of[i], [])) > 1
         if j is None or score[i][j] < MATCH_THRESHOLD:
             best = score[i][ranked[0]] if ranked else 0.0
             if ranked and best > 0:
                 flags.append("low_score")
+            if contested:
+                flags.append("duplicate")
             results.append(MatchResult(sheet_index=i, student_id=None, score=round(best, 4),
                                        method="unmatched", candidates=candidates, flags=flags))
             continue
@@ -253,7 +256,7 @@ def match_students(sheet_readings: list[list[SheetReading]],
             flags.append("id_name_conflict")
         if s < LOW_SCORE:
             flags.append("low_score")
-        if len(strong_fans.get(top_of[i], [])) > 1 or len(strong_fans.get(j, [])) > 1:
+        if contested or len(strong_fans.get(j, [])) > 1:
             flags.append("duplicate")
 
         if ids >= 1.0 and id_top == j:
