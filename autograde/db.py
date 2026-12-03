@@ -102,6 +102,54 @@ class ChangeLog(SQLModel, table=True):
     note: str = ""
 
 
+# ---------------------------------------------------------------- course folders (sources.py)
+
+class PdfHash(SQLModel, table=True):
+    """Cache of a scanned PDF's sha256 and page count, valid while (size, mtime_ns) match."""
+    path: str = Field(primary_key=True)  # resolved absolute path
+    size: int
+    mtime_ns: int
+    sha256: str
+    pages: int = 0  # -1: not a readable PDF
+    checked_at: datetime = Field(default_factory=_now)
+
+
+class PdfAssignment(SQLModel, table=True):
+    """A human's PDF -> session mapping, by course and file name (kept when the file is replaced)."""
+    course_id: str = Field(primary_key=True)
+    pdf_name: str = Field(primary_key=True)
+    session: str
+    sha256: str = ""  # of the file when it was assigned (for display)
+    assigned_at: datetime = Field(default_factory=_now)
+
+
+class PdfDetection(SQLModel, table=True):
+    """Result of reading a PDF's first sheets to guess its session, by file content."""
+    course_id: str = Field(primary_key=True)
+    sha256: str = Field(primary_key=True)
+    pdf_name: str = ""  # name when detected
+    session: str | None = None  # best-scoring session
+    score: float = 0.0
+    runner_up: str | None = None
+    runner_up_score: float = 0.0
+    auto: bool = False  # clearly ahead: maps the PDF without a human
+    scores_json: str = "{}"  # {session: score}
+    reader: str = ""
+    detected_at: datetime = Field(default_factory=_now)
+
+
+class ExamSource(SQLModel, table=True):
+    """Sync state of an exam that belongs to a course folder session."""
+    exam_id: str = Field(primary_key=True)
+    course_id: str = Field(index=True)
+    session: str
+    sources_json: str = "[]"  # [{"name", "sha256", "size"}] of the PDFs last read (sorted by name)
+    read_sha: str = ""  # sha256 of the PDF file the exam was last read from (Exam.pdf_path)
+    key_json: str = ""  # this session's ExamSpec as parsed from answer-key.md at the last sync
+    roster_hash: str = ""  # sha256 of student-list.md at the last sync
+    last_synced: datetime | None = None
+
+
 # ---------------------------------------------------------------- engine
 
 def get_engine(db_path: str | Path):

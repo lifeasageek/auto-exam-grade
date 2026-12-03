@@ -17,7 +17,7 @@ from autograde.course import (
     parse_student_list,
 )
 
-REAL_COURSE = Path(__file__).resolve().parent.parent / "2026-software-security"
+REAL_COURSE = Path(__file__).resolve().parent.parent / "input-data" / "2026-software-security"
 
 KEY = textwrap.dedent("""\
     # Paper Quiz — Answer Key
