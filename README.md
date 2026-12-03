@@ -43,7 +43,7 @@ uv run autograde serve            # http://127.0.0.1:8000
 Readers are pluggable (`--reader`, repeatable). With two readers, any
 disagreement is sent to review:
 
-- `claude-code` (default): headless `claude -p` with structured output; `claude-code:opus` picks a model
+- `claude-code:opus` (default): headless `claude -p` with structured output on your subscription; `claude-code:sonnet` is cheaper
 - `import:readings.json`: readings produced elsewhere (e.g. hand-labeled)
 
 A re-run of an exam that is already in the DB is refused unless `--replace`

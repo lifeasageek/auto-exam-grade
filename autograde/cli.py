@@ -53,7 +53,7 @@ def run(
     session: Optional[str] = typer.Option(None, help="session in the answer key, e.g. 2026-11-17"),
     exam: Optional[Path] = typer.Option(None, help="exam.yaml (metadata + key), or overrides with --course"),
     roster: Optional[Path] = typer.Option(None, help="roster.csv (student_id,name)"),
-    reader: list[str] = typer.Option(["claude-code"],
+    reader: list[str] = typer.Option(["claude-code:opus"],
                                      help="reader spec, repeatable: claude-code[:model] (uses your Claude subscription via the claude CLI) or import:readings.json"),
     db: Path = typer.Option(Path("data/grades.db"), help="SQLite database"),
     work: Path = typer.Option(Path("data/runs"), help="where page images are written"),
