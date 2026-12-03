@@ -89,13 +89,9 @@
 
     <section class="keycard" aria-label="Answer key">
       <h2>Answer key</h2>
+      {{ ui.key_answers(qspec, matched_answer(a)) }}
+      {% if auto and auto.matched_answer and not matched_answer(a) %}<p class="sm muted">Closest accepted answer: “{{ auto.matched_answer }}”.</p>{% endif %}
       {% if qspec %}
-      <p class="key-canon">{{ qspec.answers[0] if qspec.answers else "—" }}</p>
-      {% if qspec.answers|length > 1 %}
-      <p class="key-alts"><span class="muted">Also accepted:</span> {% for x in qspec.answers[1:] %}<span class="keyans">{{ x }}</span>{% endfor %}</p>
-      {% endif %}
-      {% if auto and auto.matched_answer %}<p class="sm muted">Auto-grade compared against “{{ auto.matched_answer }}”.</p>{% endif %}
-      {% if qspec.tolerance %}<p class="sm muted">Tolerance ±{{ qspec.tolerance }}</p>{% endif %}
       {% if qspec.prompt or qspec.options %}
       <details class="prompt" id="prompt">
         <summary>Question text <kbd>Q</kbd></summary>
@@ -103,8 +99,6 @@
         {% if qspec.options %}<ol class="options">{% for o in qspec.options %}<li>{{ o }}</li>{% endfor %}</ol>{% endif %}
       </details>
       {% endif %}
-      {% else %}
-      <p class="t-bad">This question is not in the answer key.</p>
       {% endif %}
     </section>
 
@@ -119,6 +113,7 @@
         {% for r in reasons %}<li>{{ r }}</li>{% endfor %}
       </ul>
       {% endif %}
+      {% if typo_target(a) %}<p class="card-typo">{{ ui.typo(a) }}</p>{% endif %}
 
       <form class="inline-edit" id="text-form" data-post="/api/answer/{{ a.id }}/text" data-next="after">
         <label for="text-input">Graded text <kbd>E</kbd></label>
@@ -149,7 +144,7 @@
       <button type="button" class="btn" data-post="/api/answer/{{ a.id }}/add-to-key" data-next="after" data-key="addkey"
         {% if not a.final_text %}disabled{% endif %}
         data-confirm="Add “{{ a.final_text }}” to the accepted answers for Q{{ a.question }} and regrade every sheet? Manual scores are kept.">
-        <kbd>+</kbd> Add “{{ a.final_text|truncate(24) }}” to key</button>
+        <kbd>+</kbd> Add to key</button>
       <button type="button" class="btn btn-quiet" data-post="/api/answer/{{ a.id }}/reset" data-next="self" data-key="reset"
         {% if not (a.text_overridden or a.points_overridden) %}disabled{% endif %}><kbd>R</kbd> Reset to auto</button>
     </div>

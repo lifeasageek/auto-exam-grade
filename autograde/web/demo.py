@@ -72,6 +72,11 @@ def _lev(a: str, b: str) -> int:
     return prev[-1]
 
 
+def _typo_budget(s: str) -> int:
+    n = len(s.replace(" ", ""))
+    return 0 if n <= 4 else (1 if n <= 7 else 2)
+
+
 def demo_grade(q: QuestionSpec, text: str, near_miss_distance: int = 2) -> GradeResult:
     """Minimal stand-in for grading.grade_text (exact match after normalization)."""
     n = _norm(text)
@@ -87,8 +92,15 @@ def demo_grade(q: QuestionSpec, text: str, near_miss_distance: int = 2) -> Grade
             "\uac00" <= ch <= "\ud7a3" for a in q.answers for ch in a):
         flags.append("other_language")
     closest = min(q.answers, key=lambda a: _lev(_norm(a), n)) if q.answers else None
-    if q.type == "word" and closest and _lev(_norm(closest), n) <= near_miss_distance:
-        flags.append("near_miss")
+    if q.type == "word" and closest:
+        dist = _lev(_norm(closest), n)
+        budget = _typo_budget(_norm(closest)) if not any(ch.isdigit() for ch in n + closest) else 0
+        if 0 < dist <= budget:  # small misspelling: full marks, marked "typo"
+            return GradeResult(question=q.id, final_text=text, normalized=n, auto_correct=True,
+                               points=q.points, max_points=q.points, status="correct",
+                               flags=flags + ["typo"], matched_answer=closest)
+        if dist == budget + 1:
+            flags.append("near_miss")
     status = "review" if REVIEW_FLAGS & set(flags) else "wrong"
     return GradeResult(question=q.id, final_text=text, normalized=n, auto_correct=False, points=0,
                        max_points=q.points, status=status, flags=flags, matched_answer=closest)
@@ -195,7 +207,9 @@ def seed_demo(db_path: str | Path, img_dir: str | Path | None = None, seed: int 
             if idx == 8:
                 per_q[0] = "비동기적으로"  # Korean answer to an English key
             if idx == 2:
-                per_q[0] = "asynchronosly"  # misspelling -> near miss
+                per_q[0] = "asynchronosly"  # one letter off -> typo, full marks
+            if idx == 9:
+                per_q[0] = "asyncronsly"  # three letters off -> near miss, needs a check
             shown = [p[0] if isinstance(p, tuple) else p for p in per_q]
             page = _draw_page(img_dir / f"sheet{idx:02d}.png", f"ID {written_id}   {name}", shown, rnd)
             readings = []

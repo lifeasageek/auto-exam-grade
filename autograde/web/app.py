@@ -10,6 +10,7 @@ Every manual change goes through `_set` / `_regrade`, which call
 from __future__ import annotations
 
 import csv
+import difflib
 import io
 import json
 import re
@@ -53,6 +54,7 @@ FLAG_LABEL = {
     "unparseable": "can't be read as an answer",
     "missing": "not found on the sheet",
     "other_language": "answered in another language: possible translation",
+    "typo": "small misspelling, counted correct",
     # student-match problems (sheet level)
     "unmatched": "no matching student",
     "low_score": "unclear match to student",
@@ -95,6 +97,10 @@ def describe_flag(flag: str, q: QuestionSpec | None, a: Answer, readings: list[d
         return "several choices circled"
     elif flag == "unparseable" and q is not None:
         return {"number": "can't be read as a number", "choice": "can't be read as a choice"}.get(q.type, base)
+    elif flag == "typo":
+        auto = a.auto
+        if auto and auto.matched_answer:
+            return f"small misspelling, counted as \u2018{auto.matched_answer}\u2019"
     elif flag == "other_language":
         lang = "Korean" if re.search(r"[\uac00-\ud7a3\u3131-\u318e]", a.final_text or "") else "another language"
         return f"answered in {lang}: possible translation"
@@ -103,6 +109,66 @@ def describe_flag(flag: str, q: QuestionSpec | None, a: Answer, readings: list[d
         if low:
             return "low confidence (" + ", ".join(low) + ")"
     return base
+
+
+_CIRCLED = "①②③④⑤⑥⑦⑧⑨⑩"
+
+
+def choice_option(q: QuestionSpec | None, answer: str) -> str | None:
+    """Option text for a choice answer like "2", "(2)" or "②", when the question lists options."""
+    if q is None or q.type != "choice" or not q.options:
+        return None
+    a = (answer or "").strip()
+    idx = None
+    if a and a[0] in _CIRCLED:
+        idx = _CIRCLED.index(a[0])
+    else:
+        m = re.fullmatch(r"\(?\s*(\d+)\s*\)?\.?", a)
+        if m:
+            idx = int(m.group(1)) - 1
+    if idx is None:
+        return None
+    marker = _CIRCLED[idx] if idx < len(_CIRCLED) else None
+    for o in q.options:  # prefer an option that starts with the same circled number
+        if marker and o.strip().startswith(marker):
+            return o.strip()
+    return q.options[idx].strip() if 0 <= idx < len(q.options) else None
+
+
+def matched_answer(a: Answer) -> str | None:
+    """The accepted answer the student's answer matched, if it was graded correct."""
+    auto = a.auto
+    if auto and auto.auto_correct and auto.matched_answer:
+        return auto.matched_answer
+    return None
+
+
+def typo_target(a: Answer) -> str | None:
+    """The accepted answer a typo-tolerant grade matched, when the answer carries the typo flag."""
+    if "typo" not in a.flags:
+        return None
+    auto = a.auto
+    return auto.matched_answer if auto and auto.matched_answer else None
+
+
+def typo_diff(text: str, target: str) -> Markup:
+    """Student text and matched answer with the differing letters wrapped in <mark>."""
+    text, target = text or "", target or ""
+    fold = text.lower() != target.lower()  # case-only typos compare case-sensitively
+    sm = difflib.SequenceMatcher(None, text.lower() if fold else text, target.lower() if fold else target,
+                                 autojunk=False)
+    left, right = [], []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        a_seg, b_seg = str(escape(text[i1:i2])), str(escape(target[j1:j2]))
+        if tag == "equal":
+            left.append(a_seg)
+            right.append(b_seg)
+            continue
+        left.append(f"<mark>{a_seg}</mark>" if a_seg else '<mark class="gap" title="missing letter">\u2038</mark>')
+        if b_seg:
+            right.append(f"<mark>{b_seg}</mark>")
+    return Markup(f'<span class="diff-student">{"".join(left)}</span> <span class="diff-arrow">\u2192</span> '
+                  f'<span class="diff-key">{"".join(right)}</span>')
 
 
 def render_md(text: str | None) -> Markup:
@@ -140,10 +206,10 @@ def crop_bounds(a: Answer) -> tuple[float, float] | None:
         return None
     top, bot = sorted((max(0.0, min(1.0, a.y_top)), max(0.0, min(1.0, a.y_bottom))))
     span = bot - top
-    pad = max(0.07, span * 0.8)
+    pad = max(0.04, span * 0.6)
     y0, y1 = max(0.0, top - pad), min(1.0, bot + pad)
-    if y1 - y0 < 0.22:  # never show a sliver; positions are approximate
-        grow = (0.22 - (y1 - y0)) / 2
+    if y1 - y0 < 0.14:  # never show a sliver; positions are approximate
+        grow = (0.14 - (y1 - y0)) / 2
         y0, y1 = max(0.0, y0 - grow), min(1.0, y1 + grow)
     return y0, y1
 
@@ -208,8 +274,12 @@ class ExamData:
         return "review" if self.is_open(a) else points_kind(a)
 
     def reasons(self, a: Answer) -> list[str]:
+        """Flags in plain words. "typo" is left out: it is shown as its own calm marker."""
         rs = answer_readings(a)
-        return [describe_flag(f, self.qmap.get(a.question), a, rs) for f in a.flags]
+        return [describe_flag(f, self.qmap.get(a.question), a, rs) for f in a.flags if f != "typo"]
+
+    def typo_count(self, sub: Submission) -> int:
+        return sum(1 for a in self.answers_by_sub.get(sub.id, []) if typo_target(a))
 
     def match_issues(self, sub: Submission) -> list[str]:
         """Student-match problems on a sheet that still need a human look."""
@@ -284,13 +354,15 @@ def exam_stats(d: ExamData) -> dict[str, Any]:
         ans = [a for a in d.answers if a.question == q.id]
         n = len(ans)
         kinds = Counter(d.kind(a) for a in ans)
-        acc = (sum(a.points / a.max_points for a in ans if a.max_points > 0) / n) if n else None
-        wrong = Counter(_norm(a.final_text) for a in ans
-                        if d.kind(a) in ("wrong", "review") and _norm(a.final_text))
+        # accuracy counts only decided answers; open checks are shown separately
+        decided = [a for a in ans if not d.is_open(a) and a.max_points > 0]
+        acc = (sum(a.points / a.max_points for a in decided) / len(decided)) if decided else None
+        wrong = Counter(_norm(a.final_text) for a in ans if d.kind(a) == "wrong" and _norm(a.final_text))
         qstats.append({
-            "q": q, "n": n, "acc": acc, "kinds": kinds, "top_wrong": wrong.most_common(3),
-            "open": kinds.get("review", 0),
-            "suspect": n >= 3 and acc is not None and acc < 0.4,
+            "q": q, "n": n, "decided": len(decided), "acc": acc, "kinds": kinds,
+            "top_wrong": wrong.most_common(3), "open": kinds.get("review", 0),
+            "typos": sum(1 for a in ans if typo_target(a)),
+            "suspect": len(decided) >= 3 and acc is not None and acc < 0.4,
         })
     open_subs = [sub for sub in d.subs if d.open_count(sub)]
     match_subs = [sub for sub in d.subs if d.match_issues(sub)]
@@ -308,6 +380,91 @@ def exam_stats(d: ExamData) -> dict[str, Any]:
         "max_total": d.max_total,
         "hist": histogram_svg(totals, d.max_total),
         "qstats": qstats,
+    }
+
+
+# ------------------------------------------------------------------ students workspace data
+
+STATUS_RANK = {"check": 0, "done": 1, "missing": 2}
+
+
+def student_row(d: ExamData, st: Student) -> dict[str, Any]:
+    subs = d.subs_of_student.get(st.student_id, [])
+    sub = subs[0] if subs else None
+    open_n = sum(d.open_count(x) for x in subs)
+    issues = list(dict.fromkeys(i for x in subs for i in d.match_issues(x)))
+    checks = open_n + len(issues)
+    return {"key": f"st:{st.student_id}", "query": urlencode({"sid": st.student_id}),
+            "st": st, "name": st.name, "ident": st.student_id, "subs": subs, "sub": sub,
+            "score": d.total(sub) if sub else None, "open": open_n, "issues": issues, "checks": checks,
+            "typos": sum(d.typo_count(x) for x in subs),
+            "status": "missing" if not sub else ("check" if checks else "done"),
+            "reviewed": bool(subs) and all(x.reviewed for x in subs), "unmatched": False}
+
+
+def unmatched_row(d: ExamData, sub: Submission) -> dict[str, Any]:
+    m = sub.match
+    open_n = d.open_count(sub)
+    header = sub.readings[0] if sub.readings else None
+    return {"key": f"sub:{sub.id}", "query": urlencode({"s": sub.id}), "st": None,
+            "name": f"Sheet {sub.sheet_index + 1}", "ident": (header.name_text + " " + header.student_id_text).strip()
+            if header else "", "subs": [sub], "sub": sub, "score": d.total(sub), "open": open_n,
+            "issues": [FLAG_LABEL["unmatched"]], "checks": open_n + 1, "status": "check",
+            "typos": d.typo_count(sub),
+            "reviewed": sub.reviewed, "unmatched": True,
+            "cands": [(cid, sc, d.name_of.get(cid, "?")) for cid, sc in (m.candidates if m else [])],
+            "headers": [(r.reader, r.student_id_text, r.name_text) for r in sub.readings]}
+
+
+def workspace_rows(d: ExamData) -> tuple[list[dict], list[dict]]:
+    rows = [student_row(d, st) for st in d.students]
+    rows.sort(key=lambda r: (STATUS_RANK[r["status"]], r["ident"]))
+    return rows, [unmatched_row(d, sub) for sub in d.subs if not sub.student_id]
+
+
+def row_counts(rows: list[dict], unmatched: list[dict]) -> dict[str, int]:
+    c = Counter(r["status"] for r in rows + unmatched)
+    return {"all": len(rows) + len(unmatched), "check": c.get("check", 0), "done": c.get("done", 0),
+            "missing": c.get("missing", 0), "typo": sum(1 for r in rows + unmatched if r["typos"])}
+
+
+def answer_view(d: ExamData, a: Answer) -> dict[str, Any]:
+    bounds = crop_bounds(a)
+    band = None
+    if bounds:
+        y0, y1 = bounds
+        band = {"top": (a.y_top - y0) / (y1 - y0) * 100, "height": (a.y_bottom - a.y_top) / (y1 - y0) * 100}
+    return {"a": a, "q": d.qmap.get(a.question), "kind": d.kind(a), "open": d.is_open(a),
+            "resolved": d.resolved(a), "reasons": d.reasons(a), "readers": answer_readings(a),
+            "band": band, "accept_kind": points_kind(a) if d.is_open(a) else None,
+            "typo_target": typo_target(a)}
+
+
+def student_detail(d: ExamData, sid: str | None = None, sub_id: int | None = None) -> dict[str, Any]:
+    """Everything the workspace main pane shows for one roster student or one sheet."""
+    sub = None
+    if sub_id is not None:
+        sub = d.sub_by_id.get(sub_id)
+        if sub is None:
+            raise HTTPException(404, "sheet not found")
+        sid = sub.student_id
+    student = next((st for st in d.students if st.student_id == sid), None) if sid else None
+    if sid and student is None and sub is None:
+        raise HTTPException(404, f"student {sid} is not on the roster")
+    subs = d.subs_of_student.get(sid, []) if sid else ([sub] if sub else [])
+    if sub is None and subs:
+        sub = subs[0]
+    row = student_row(d, student) if student else (unmatched_row(d, sub) if sub else None)
+    pages = pages_of(sub) if sub else []
+    return {
+        "key": row["key"] if row else "", "row": row, "student": student, "sub": sub, "subs": subs,
+        "pages": pages, "page_v": [_page_version(pg.path) for pg in pages],
+        "answers": [answer_view(d, a) for a in d.answers_by_sub.get(sub.id, [])] if sub else [],
+        "total": d.total(sub) if sub else None, "match": sub.match if sub else None,
+        "readings": sub.readings if sub else [], "match_issues": d.match_issues(sub) if sub else [],
+        "open_n": d.open_count(sub) if sub else 0,
+        "free_sheets": [unmatched_row(d, x) for x in d.subs if not x.student_id] if not sub else [],
+        "taken": set(d.subs_of_student),
     }
 
 
@@ -438,7 +595,8 @@ def create_app(db_path: str | Path) -> FastAPI:
     env.filters["pts"] = fmt_pts
     env.filters["md"] = render_md
     env.globals.update(STATUS_ICON=STATUS_ICON, STATUS_LABEL=STATUS_LABEL, FLAG_LABEL=FLAG_LABEL,
-                       FLAGS=FLAGS,
+                       FLAGS=FLAGS, choice_option=choice_option, matched_answer=matched_answer,
+                       typo_target=typo_target, typo_diff=typo_diff,
                        asset_v=int(max(f.stat().st_mtime for f in (HERE / "static").iterdir())))
 
     def session() -> Session:
@@ -499,38 +657,50 @@ def create_app(db_path: str | Path) -> FastAPI:
             st = exam_stats(d)
         return page(request, "exam.html", exam=exam, spec=d.spec, st=st, tab="overview")
 
+    def _pick(rows: list[dict], unmatched: list[dict], show: str) -> dict | None:
+        pool = rows + unmatched
+        ok = (lambda r: r["typos"] > 0) if show == "typo" else (lambda r: not show or r["status"] == show)
+        return next((r for r in pool if ok(r)), pool[0] if pool else None)
+
     @app.get("/exam/{exam_id}/students", response_class=HTMLResponse)
-    def students(request: Request, exam_id: str):
-        with session() as s:
-            exam = get_exam(s, exam_id)
-            d = ExamData(s, exam)
-            rows = []
-            for st in d.students:
-                subs = d.subs_of_student.get(st.student_id, [])
-                sub = subs[0] if subs else None
-                open_n = sum(d.open_count(x) for x in subs)
-                issues = list(dict.fromkeys(i for x in subs for i in d.match_issues(x)))
-                checks = open_n + len(issues)
-                status = "missing" if not sub else ("check" if checks else "done")
-                rows.append({"st": st, "subs": subs, "sub": sub, "score": d.total(sub) if sub else None,
-                             "open": open_n, "issues": issues, "checks": checks, "status": status,
-                             "reviewed": bool(subs) and all(x.reviewed for x in subs)})
-            # rows needing a check first, then done, then missing; by ID within each
-            rank = {"check": 0, "done": 1, "missing": 2}
-            rows.sort(key=lambda r: (rank[r["status"]], r["st"].student_id))
-            counts = Counter(r["status"] for r in rows)
-            unmatched = []
-            taken = set(d.subs_of_student)
-            for sub in d.subs:
-                if sub.student_id:
-                    continue
-                m = sub.match
-                cands = [(cid, sc, d.name_of.get(cid, "?")) for cid, sc in (m.candidates if m else [])]
-                headers = [(r.reader, r.student_id_text, r.name_text) for r in sub.readings]
-                unmatched.append({"sub": sub, "cands": cands, "headers": headers,
-                                  "score": d.total(sub), "open": d.open_count(sub)})
-        return page(request, "students.html", exam=exam, d=d, rows=rows, unmatched=unmatched,
-                    taken=taken, counts=counts, tab="students")
+    def students(request: Request, exam_id: str, s: int | None = None, sid: str | None = None,
+                 show: str = ""):
+        """Two-pane workspace: roster sidebar plus the selected student's sheet, checked in place."""
+        with session() as ses:
+            exam = get_exam(ses, exam_id)
+            d = ExamData(ses, exam)
+            rows, unmatched = workspace_rows(d)
+            if s is None and not sid:
+                first = _pick(rows, unmatched, show)
+                if first is not None:
+                    s, sid = (first["sub"].id, None) if first["unmatched"] else (None, first["ident"])
+            sel = student_detail(d, sid=sid, sub_id=s) if (s is not None or sid) else None
+        return page(request, "students.html", exam=exam, spec=d.spec, d=d, rows=rows, unmatched=unmatched,
+                    counts=row_counts(rows, unmatched), sel=sel, show=show, tab="students")
+
+    @app.get("/exam/{exam_id}/ws")
+    def workspace_fragment(exam_id: str, s: int | None = None, sid: str | None = None, sidebar: int = 0):
+        """HTML fragments for in-place updates: the main pane, the selected sidebar row, chip counts,
+        and (sidebar=1) the whole sidebar list."""
+        with session() as ses:
+            exam = get_exam(ses, exam_id)
+            d = ExamData(ses, exam)
+            if s is None and not sid:
+                raise HTTPException(400, "give s (sheet id) or sid (student id)")
+            sel = student_detail(d, sid=sid, sub_id=s)
+            rows, unmatched = workspace_rows(d)
+            ctx = dict(exam=exam, spec=d.spec, d=d, sel=sel, rows=rows, unmatched=unmatched)
+            out = {
+                "key": sel["key"], "query": sel["row"]["query"] if sel["row"] else "",
+                "title": (sel["row"]["name"] if sel["row"] else "Students") + " | " + exam.title,
+                "main": env.get_template("_ws_main.html").render(ctx),
+                "row": env.get_template("_ws_row.html").render(dict(ctx, r=sel["row"])) if sel["row"] else "",
+                "counts": row_counts(rows, unmatched),
+                "open": sel["open_n"], "checks": sel["row"]["checks"] if sel["row"] else 0,
+            }
+            if sidebar:
+                out["sidebar"] = env.get_template("_ws_list.html").render(ctx)
+        return out
 
     @app.get("/exam/{exam_id}/review", response_class=HTMLResponse)
     def review(request: Request, exam_id: str, flag: str = "", q: str = "", unresolved: int = 1,

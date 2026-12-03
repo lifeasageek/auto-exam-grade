@@ -3,7 +3,8 @@
   {% if st.open %}
   <p class="checkline-main"><span class="ico" aria-hidden="true">?</span>
     <span><b class="num">{{ st.open }}</b> answer{{ "" if st.open == 1 else "s" }} need{{ "s" if st.open == 1 else "" }} checking across <b class="num">{{ st.open_sheets }}</b> student{{ "" if st.open_sheets == 1 else "s" }}</span></p>
-  <a class="btn btn-primary" href="/exam/{{ exam.id }}/review?unresolved=1">Start checking</a>
+  <a class="btn btn-primary" href="/exam/{{ exam.id }}/students?show=check">Start checking</a>
+  <a class="sm" href="/exam/{{ exam.id }}/review?unresolved=1">or go question by question</a>
   {% else %}
   <p class="checkline-main"><span class="ico ok" aria-hidden="true">✓</span><span>No answers need checking</span></p>
   {% endif %}

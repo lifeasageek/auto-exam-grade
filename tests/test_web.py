@@ -124,7 +124,7 @@ def test_crop_endpoint_returns_png(env):
     assert r.status_code == 200 and r.headers["content-type"] == "image/png"
     assert r.content[:8] == b"\x89PNG\r\n\x1a\n"
     crop_h = Image.open(io.BytesIO(r.content)).height
-    assert crop_h < full_h * 0.5
+    assert crop_h < full_h * 0.3
     r = client.get(f"/img/answer/{without.id}")  # no position: whole page
     assert r.status_code == 200
     assert Image.open(io.BytesIO(r.content)).height == full_h
@@ -141,7 +141,8 @@ def test_mark_points_text_actions_update_db_and_log(env):
     canon = {q.id: q.answers[0] for q in demo.demo_spec().questions}
     review = _answers(engine, status="review")
     c = next(x for x in review if x.final_text != canon[x.question])
-    a, b = [x for x in review if x.id != c.id][:2]
+    a = next(x for x in review if x.id != c.id and x.points == 0)
+    b = next(x for x in review if x.id not in (a.id, c.id))
 
     r = client.post(f"/api/answer/{a.id}/mark", json={"status": "correct"})
     assert r.status_code == 200 and r.json()["answer"]["resolved"]
@@ -239,8 +240,8 @@ def test_assign_student_and_confirm_match(env):
     unmatched = next(s for s in _subs(engine) if s.student_id is None)
     taken = {s.student_id for s in _subs(engine)}
     free_id = next(sid for sid, _ in demo.ROSTER if sid not in taken)
-    page = client.get(f"/exam/{EID}/students").text
-    assert "Sheets that matched no student" in page and "no matching student" in page
+    page = client.get(f"/exam/{EID}/students?s={unmatched.id}").text
+    assert "Sheets with no student" in page and "no matching student" in page
 
     assert client.post(f"/api/submission/{unmatched.id}/assign", json={"student_id": "9999-00000"}).status_code == 400
     r = client.post(f"/api/submission/{unmatched.id}/assign", json={"student_id": free_id})
@@ -261,10 +262,91 @@ def test_assign_student_and_confirm_match(env):
 def test_student_list_needs_check_first(env):
     client, engine = env
     html = client.get(f"/exam/{EID}/students").text
-    statuses = [chunk.split('"')[0] for chunk in html.split('data-status="')[1:]]
+    roster = html.split('id="ws-roster"')[1].split('id="ws-unmatched"')[0]
+    statuses = [chunk.split('"')[0] for chunk in roster.split('data-status="')[1:]]
+    assert len(statuses) == len(demo.ROSTER)
     assert statuses == sorted(statuses, key=lambda s: {"check": 0, "done": 1, "missing": 2}[s])
-    assert "missing / no sheet" in html
-    assert "Needs check" in html and "Missing sheet" in html
+    assert "No sheet" in html and "Needs check" in html and "Missing sheet" in html
+    for name, _ in [(n, i) for i, n in demo.ROSTER]:
+        assert name in html
+
+
+# ------------------------------------------------------------------ students workspace
+
+def _ws(client, **params):
+    r = client.get(f"/exam/{EID}/ws", params=params)
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_workspace_lands_on_first_student_needing_check(env):
+    client, engine = env
+    html = client.get(f"/exam/{EID}/students?show=check").text
+    data = json.loads(html.split('<script id="ws-data" type="application/json">')[1].split("</script>")[0])
+    assert data["show"] == "check" and data["key"].startswith(("st:", "sub:"))
+    assert 'class="ws-detail"' in html and 'class="card' in html  # main pane rendered in place
+    assert client.get(f"/exam/{EID}").text.count(f"/exam/{EID}/students?show=check") >= 1
+
+
+def test_workspace_fragment_shows_student_detail_and_all_keys(env):
+    client, engine = env
+    sid, name = demo.ROSTER[0]
+    j = _ws(client, sid=sid)
+    assert j["key"] == f"st:{sid}" and j["query"] == f"sid={sid}"
+    assert set(j) >= {"main", "row", "counts", "title", "open", "checks"}
+    assert name in j["main"] and name in j["row"] and 'data-sel="st:' in j["row"]
+    # every accepted answer is shown, canonical first
+    assert "speculative execution" in j["main"] and "speculation" in j["main"]
+    assert "/img/answer/" in j["main"] and "/img/sheet/" in j["main"]
+    assert "Also accepted" in j["main"]
+    assert "sidebar" not in j and "ws-roster" in _ws(client, sid=sid, sidebar=1)["sidebar"]
+    # choice questions show the option text of the correct choice
+    assert "② IBPB" in j["main"]
+    assert client.get(f"/exam/{EID}/ws", params={"sid": "0000-00000"}).status_code == 404
+    assert client.get(f"/exam/{EID}/ws").status_code == 400
+
+
+def test_workspace_in_place_update_after_action(env):
+    client, engine = env
+    a = _answers(engine, status="review")[0]
+    sub = next(x for x in _subs(engine) if x.id == a.submission_id)
+    before = _ws(client, s=sub.id)
+    assert f'id="card-{a.id}"' in before["main"] and 'data-open="1"' in before["main"]
+    client.post(f"/api/answer/{a.id}/mark", json={"status": "correct"})
+    after = _ws(client, s=sub.id)
+    assert after["open"] == before["open"] - 1
+    assert after["checks"] == before["checks"] - 1
+    card = after["main"].split(f'id="card-{a.id}"')[1].split("</article>")[0]
+    assert 'data-open="0"' in card and "✎ manual" in card
+    if after["checks"] == 0:
+        assert after["counts"]["check"] == before["counts"]["check"] - 1
+
+
+def test_workspace_student_without_sheet_can_take_unmatched_sheet(env):
+    client, engine = env
+    taken = {x.student_id for x in _subs(engine)}
+    sid, name = next((i, n) for i, n in demo.ROSTER if i not in taken)
+    unmatched = next(x for x in _subs(engine) if x.student_id is None)
+    j = _ws(client, sid=sid)
+    assert "No sheet" in j["main"] and f"/api/submission/{unmatched.id}/assign" in j["main"]
+    assert f"Assign this sheet to {name}" in j["main"]
+    client.post(f"/api/submission/{unmatched.id}/assign", json={"student_id": sid})
+    j2 = _ws(client, s=unmatched.id, sidebar=1)
+    assert j2["key"] == f"st:{sid}"  # the sheet now belongs to the student
+    assert "ws-unmatched" not in j2["sidebar"]
+    assert j2["counts"]["missing"] == j["counts"]["missing"] - 1
+
+
+def test_overview_wrong_answers_exclude_open_checks(env):
+    client, engine = env
+    html = client.get(f"/exam/{EID}").text
+    q1 = html.split(">Q1<")[1].split("</tr>")[0]
+    open_q1 = [a for a in _answers(engine, question="1") if a.status == "review"]
+    for a in open_q1:
+        if a.final_text and not any(b.final_text == a.final_text and b.status == "wrong"
+                                    for b in _answers(engine, question="1")):
+            assert f'{a.final_text} <b>' not in q1
+    assert "need" in q1 and "check" in q1
 
 
 def test_sheet_reviewed_and_rotate(env, monkeypatch):
@@ -304,3 +386,33 @@ def test_csv_export_has_bom_korean_and_blank_missing(env):
     assert missing["total"] == "" and missing["Q1"] == ""
     present = next(row for row in rows if row["name"] == "김하늘")
     assert present["total"] != "" and present["Q5"] != ""
+
+
+def test_typo_counted_correct_with_marker_not_a_check(env):
+    client, engine = env
+    a = next(x for x in _answers(engine, question="1") if x.final_text == "asynchronosly")
+    assert a.status == "correct" and "typo" in a.flags and a.points == a.max_points
+    sub = next(x for x in _subs(engine) if x.id == a.submission_id)
+    j = _ws(client, s=sub.id)
+    card = j["main"].split(f'id="card-{a.id}"')[1].split("</article>")[0]
+    assert "✎ typo" in card and "counted as ‘asynchronously’" in card
+    assert "<mark" in card and 'data-open="0"' in card and "Needs check" not in card
+    assert "✎1" in j["row"]
+    r = client.get(f"/exam/{EID}/review?aid={a.id}&unresolved=0").text
+    assert "✎ typo" in r
+    assert "✎ typo" in client.get(f"/exam/{EID}/sheet/{sub.id}").text
+    # overview count links to a typo-filtered review queue
+    ov = client.get(f"/exam/{EID}").text
+    assert "flag=typo" in ov
+    q = client.get(f"/exam/{EID}/review?q=1&flag=typo&unresolved=0").text
+    assert "asynchronosly" in q
+    # workspace typo chip
+    ws = client.get(f"/exam/{EID}/students?show=typo").text
+    assert 'data-show="typo"' in ws
+
+
+def test_typo_diff_marks_letters():
+    from autograde.web.app import typo_diff
+    html = str(typo_diff("priviledge", "privilege"))
+    assert "<mark>d</mark>" in html and "privilege" in html.replace("<mark>", "").replace("</mark>", "")
+    assert "gap" in str(typo_diff("privlege", "privilege"))  # missing letter shown

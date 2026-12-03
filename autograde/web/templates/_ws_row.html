@@ -1,0 +1,21 @@
+<a class="ws-row s-{{ r.status }}{% if r.unmatched %} is-unmatched{% endif %}" href="/exam/{{ exam.id }}/students?{{ r.query }}"
+   data-sel="{{ r.key }}" data-query="{{ r.query }}" data-status="{{ r.status }}" data-checks="{{ r.checks }}" data-typos="{{ r.typos }}"
+   data-name="{{ r.name }}" data-ident="{{ r.ident }}" data-score="{{ r.score if r.score is not none else -1 }}"
+   data-search="{{ (r.name ~ ' ' ~ r.ident)|lower }}">
+  <span class="ws-row-top">
+    <span class="ws-name">{{ r.name }}</span>
+    {% if r.checks %}<span class="count-check" title="{{ r.open }} answer{{ '' if r.open == 1 else 's' }} to check{% if r.issues %}; {{ r.issues|join('; ') }}{% endif %}"><span aria-hidden="true">?</span> {{ r.checks }}</span>{% endif %}
+    {% if r.typos %}<span class="typo-count" title="{{ r.typos }} answer{{ '' if r.typos == 1 else 's' }} with a small misspelling counted correct">✎{{ r.typos }}</span>{% endif %}
+    {% if r.score is not none %}<span class="ws-score num">{{ r.score|pts }}<span class="muted">/{{ d.max_total|pts }}</span></span>{% endif %}
+  </span>
+  <span class="ws-row-bottom">
+    <span class="ws-id num">{{ r.ident }}</span>
+    <span class="ws-state">
+    {%- if r.status == 'missing' %}<span class="muted">— No sheet</span>
+    {%- elif r.unmatched %}<span class="t-bad">! No student</span>
+    {%- elif r.checks %}<span class="t-warn">? Needs check</span>
+    {%- elif r.reviewed %}<span class="t-ok">✓ Reviewed</span>
+    {%- else %}<span class="t-ok-soft">○ Matched</span>{% endif -%}
+    </span>
+  </span>
+</a>

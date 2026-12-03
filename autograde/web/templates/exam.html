@@ -15,25 +15,29 @@
 <p class="hint">A question most students got wrong usually means the key is wrong. Those rows are marked ⚠.</p>
 <table class="grid qtable">
   <thead><tr>
-    <th>Q</th><th>Accepted answers</th><th class="r">Pts</th><th class="r">Need check</th><th>Accuracy</th>
+    <th>Q</th><th>Accepted answers</th><th class="r">Pts</th><th class="r">Need check</th><th class="r" title="Small misspellings counted correct">Typos</th><th>Accuracy</th>
     <th>Most common wrong answers</th><th></th>
   </tr></thead>
   <tbody>
   {% for qs in st.qstats %}{% set q = qs.q %}
   <tr class="{% if qs.suspect %}suspect{% endif %}">
     <td class="qid">Q{{ q.id }}<div class="muted sm">{{ q.type }}</div></td>
-    <td class="keycell">{% for a in q.answers %}<span class="keyans{% if loop.first %} canon{% endif %}">{{ a }}</span>{% endfor %}
+    <td class="keycell">{{ ui.key_answers(q, none, "xs") }}
       {% if q.paper %}<div class="muted sm">{{ q.paper }}{% if q.source_label %}, {{ q.source_label }}{% endif %}</div>{% endif %}</td>
     <td class="r num">{{ q.points|pts }}</td>
     <td class="r num">{% if qs.open %}<a class="t-warn" href="/exam/{{ exam.id }}/review?q={{ q.id }}&unresolved=1">? {{ qs.open }}</a>{% else %}<span class="muted">0</span>{% endif %}</td>
+    <td class="r num">{% if qs.typos %}<a class="typo-count" href="/exam/{{ exam.id }}/review?q={{ q.id }}&flag=typo&unresolved=0" title="Spot-check the misspellings counted correct">✎ {{ qs.typos }}</a>{% else %}<span class="muted">0</span>{% endif %}</td>
     <td class="acc">
       {% set n = qs.n or 1 %}
       <div class="stack" aria-hidden="true">
         <span class="s-correct" style="width:{{ 100 * qs.kinds.get('correct', 0) / n }}%"></span><span class="s-partial" style="width:{{ 100 * qs.kinds.get('partial', 0) / n }}%"></span><span class="s-review" style="width:{{ 100 * qs.kinds.get('review', 0) / n }}%"></span><span class="s-wrong" style="width:{{ 100 * qs.kinds.get('wrong', 0) / n }}%"></span>
       </div>
       <div class="sm">
-        {% if qs.suspect %}<strong class="t-bad">⚠ {{ ((qs.acc or 0) * 100)|round|int }}% correct. Check the key.</strong>{% else %}<span class="num">{{ ((qs.acc or 0) * 100)|round|int }}%</span> correct{% endif %}
-        <span class="muted">✓{{ qs.kinds.get('correct', 0) }} ✗{{ qs.kinds.get('wrong', 0) }}</span>
+        {% if qs.acc is none %}<span class="muted">no decided answers yet</span>
+        {% elif qs.suspect %}<strong class="t-bad">⚠ {{ (qs.acc * 100)|round|int }}% correct. Check the key.</strong>
+        {% else %}<span class="num">{{ (qs.acc * 100)|round|int }}%</span> correct{% endif %}
+        <div><span class="muted">of {{ qs.decided }} decided</span>
+        {%- if qs.open %}<span class="t-warn">, ? {{ qs.open }} need{{ "s" if qs.open == 1 else "" }} check</span>{% endif %}</div>
       </div>
     </td>
     <td>{% for t, c in qs.top_wrong %}<span class="wrongans">{{ t }} <b>×{{ c }}</b></span>{% else %}<span class="muted">—</span>{% endfor %}</td>

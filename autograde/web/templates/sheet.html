@@ -83,8 +83,9 @@
           </form>
           <div class="sm">
             {% if k == 'review' %}{{ ui.needs_check(d.reasons(a), small=true) }}{% else %}{{ ui.badge(k, small=true) }}{% endif %} {{ ui.manual(a) }}
-            {% if q %}<span class="muted">key:</span> <span class="keyans canon">{{ q.answers[0] if q.answers else "—" }}</span>{% if q.answers|length > 1 %}<span class="muted"> +{{ q.answers|length - 1 }}</span>{% endif %}{% endif %}
           </div>
+          {% if typo_target(a) %}<div class="sm">{{ ui.typo(a) }}</div>{% endif %}
+          <div class="sheet-key"><span class="muted sm">Key:</span> {{ ui.key_answers(q, matched_answer(a), "xs") }}</div>
           {% if a.flags and k != 'review' %}<div class="flags sm">{{ ui.flags(d.reasons(a)) }}</div>{% endif %}
         </td>
         <td class="r">

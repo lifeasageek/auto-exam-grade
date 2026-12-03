@@ -1,0 +1,7 @@
+<div id="ws-roster">{% for r in rows %}{% include "_ws_row.html" %}{% endfor %}</div>
+{% if unmatched %}
+<div id="ws-unmatched">
+  <h2 class="ws-group"><span class="t-bad" aria-hidden="true">!</span> Sheets with no student <span class="count">{{ unmatched|length }}</span></h2>
+  {% for r in unmatched %}{% include "_ws_row.html" %}{% endfor %}
+</div>
+{% endif %}

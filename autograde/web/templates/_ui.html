@@ -30,3 +30,29 @@
 {% macro checked(a) -%}
 <span class="checked" title="A person has looked at this answer">✓ checked</span>
 {%- endmacro %}
+
+{# Every accepted answer: canonical first and largest, then all alternatives as chips (never
+   collapsed). `matched` marks the one the student's answer matched. #}
+{% macro key_answers(q, matched=none, size="") -%}
+{% if not q %}<p class="t-bad">This question is not in the answer key.</p>
+{% elif not q.answers %}<p class="t-bad">No accepted answer is set for Q{{ q.id }}.</p>
+{% else %}
+<div class="keyset{% if size %} keyset-{{ size }}{% endif %}">
+  {% set canon = q.answers[0] %}
+  <p class="key-canon">{{ canon }}{% if matched and matched == canon %} <span class="matched" title="The student's answer matched this">✓ matched</span>{% endif %}</p>
+  {% set opt = choice_option(q, canon) %}{% if opt %}<p class="key-option">{{ opt }}</p>{% endif %}
+  {% if q.answers|length > 1 %}
+  <p class="key-alts"><span class="muted">Also accepted:</span>
+    {% for x in q.answers[1:] %}<span class="keyans{% if matched and matched == x %} is-matched{% endif %}">{{ x }}{% if matched and matched == x %} ✓ matched{% endif %}{% set o2 = choice_option(q, x) %}{% if o2 %} <span class="muted">{{ o2 }}</span>{% endif %}</span>{% endfor %}
+  </p>
+  {% endif %}
+  {% if q.tolerance %}<p class="sm muted">Numbers within ±{{ q.tolerance }} count as correct.</p>{% endif %}
+</div>
+{% endif %}
+{%- endmacro %}
+
+{# Typo accepted with full marks: informational, never "needs check" #}
+{% macro typo(a, target=none) -%}
+{% set t = target or typo_target(a) %}
+{% if t %}<span class="typo-note"><span class="typo-chip" title="Small misspelling of an accepted answer, given full marks">✎ typo</span> <span class="typo-text">counted as ‘{{ t }}’:</span> <span class="typo-diff">{{ typo_diff(a.final_text, t) }}</span></span>{% endif %}
+{%- endmacro %}

@@ -22,8 +22,8 @@
     <div class="qstrip" aria-label="Per-question accuracy">
       {% for qs in st.qstats %}
       <a href="/exam/{{ exam.id }}/review?q={{ qs.q.id }}&unresolved=0" class="qchip{% if qs.suspect %} suspect{% endif %}"
-         title="Q{{ qs.q.id }}: {{ ((qs.acc or 0) * 100)|round|int }}% correct{% if qs.suspect %}. Most students missed this; check the key.{% endif %}">
-        <b>Q{{ qs.q.id }}</b><span>{% if qs.suspect %}⚠ {% endif %}{{ ((qs.acc or 0) * 100)|round|int }}%</span>{% if qs.open %}<span class="t-warn">?{{ qs.open }}</span>{% endif %}
+         title="Q{{ qs.q.id }}: {{ ((qs.acc or 0) * 100)|round|int }}% of decided answers correct{% if qs.suspect %}. Most students missed this; check the key.{% endif %}">
+        <b>Q{{ qs.q.id }}</b><span>{% if qs.suspect %}⚠ {% endif %}{{ ((qs.acc or 0) * 100)|round|int }}%</span>{% if qs.open %}<span class="t-warn">?{{ qs.open }}</span>{% endif %}{% if qs.typos %}<span class="typo-ink">✎{{ qs.typos }}</span>{% endif %}
       </a>
       {% endfor %}
     </div>

@@ -1,0 +1,174 @@
+{% import "_ui.html" as ui %}
+{% set sub = sel.sub %}{% set student = sel.student %}
+<div class="ws-detail" data-sel="{{ sel.key }}" data-sub="{{ sub.id if sub else '' }}">
+<header class="ws-head">
+  <div class="ws-title">
+    <h1>{% if student %}{{ student.name }} <span class="num muted ws-h-id">{{ student.student_id }}</span>
+        {% else %}Unmatched sheet {{ sub.sheet_index + 1 }}{% endif %}</h1>
+    {% if sub %}
+      {% set n_checks = sel.open_n + sel.match_issues|length %}
+      {% if n_checks %}<p class="checkcount"><span class="ico" aria-hidden="true">?</span> {{ n_checks }} item{{ "" if n_checks == 1 else "s" }} need{{ "s" if n_checks == 1 else "" }} checking</p>
+      {% else %}<p class="checkcount ok"><span class="ico" aria-hidden="true">✓</span> Nothing needs checking</p>{% endif %}
+    {% else %}
+      <p class="checkcount none"><span class="ico" aria-hidden="true">—</span> No sheet</p>
+    {% endif %}
+  </div>
+  {% if sub %}
+  <div class="ws-total"><span class="num big">{{ sel.total|pts }}</span><span class="muted"> / {{ d.max_total|pts }}</span></div>
+  {% if sub.reviewed %}
+  <button type="button" class="btn btn-done" data-post="/api/submission/{{ sub.id }}/reviewed" data-body='{"reviewed":false}' data-sidebar data-key="reviewed"><span aria-hidden="true">✓</span> Reviewed <span class="muted sm">(undo)</span></button>
+  {% else %}
+  <button type="button" class="btn btn-primary" data-post="/api/submission/{{ sub.id }}/reviewed" data-body='{"reviewed":true}' data-sidebar data-key="reviewed"><kbd>M</kbd> Mark sheet reviewed</button>
+  {% endif %}
+  {% endif %}
+</header>
+
+{% if sub %}
+<div class="ws-match">
+  {% if sel.match_issues %}
+  <div class="match-issue">{{ ui.needs_check(sel.match_issues) }}
+    {% if sub.student_id %}<button type="button" class="btn sm" data-post="/api/submission/{{ sub.id }}/confirm-match" data-sidebar>Confirm this student</button>{% endif %}
+  </div>
+  {% endif %}
+  <form class="assign" data-post="/api/submission/{{ sub.id }}/assign" data-sidebar>
+    <label class="field"><span>{{ "Student" if sub.student_id else "Assign to" }}</span>
+      <select name="student_id">
+        <option value="">— no student —</option>
+        {% set cands = sel.row.cands if sel.row and sel.row.cands else [] %}
+        {% if cands %}<optgroup label="Suggested">
+          {% for cid, sc, nm in cands %}<option value="{{ cid }}">{{ nm }} ({{ cid }}), match {{ (sc * 100)|round|int }}%</option>{% endfor %}
+        </optgroup>{% endif %}
+        <optgroup label="Roster">
+          {% for st in d.students %}<option value="{{ st.student_id }}" {% if st.student_id == sub.student_id %}selected{% endif %}>{{ st.name }} ({{ st.student_id }}){% if st.student_id != sub.student_id and st.student_id in sel.taken %}, has a sheet{% endif %}</option>{% endfor %}
+        </optgroup>
+      </select></label>
+    <button class="btn" type="submit">{{ "Reassign" if sub.student_id else "Assign" }}</button>
+  </form>
+  <p class="sm muted ws-matchinfo">
+    {% if sel.match %}Matched by {{ sel.match.method }}{% if sel.match.score %}, score {{ (sel.match.score * 100)|round|int }}%{% endif %}.{% endif %}
+    {% for r in sel.readings %} {{ r.reader }} read “{{ r.name_text }}” {{ r.student_id_text }}.{% endfor %}
+    {% if sel.subs|length > 1 %}<br><span class="t-bad">This student has {{ sel.subs|length }} sheets:</span>
+      {% for x in sel.subs %}<a href="/exam/{{ exam.id }}/students?s={{ x.id }}" data-ws-query="s={{ x.id }}"{% if x.id == sub.id %} aria-current="true"{% endif %}>sheet {{ x.sheet_index + 1 }}</a>{% if not loop.last %}, {% endif %}{% endfor %}{% endif %}
+    <a href="/exam/{{ exam.id }}/sheet/{{ sub.id }}">Open as a separate page</a>
+  </p>
+</div>
+
+<div class="ws-body">
+  <section class="ws-pages" aria-label="Sheet pages">
+    {% for pg in sel.pages %}{% set pi = loop.index0 %}
+    <figure class="page">
+      <div class="page-tools">
+        <span class="muted sm">Page {{ pi + 1 }}{% if pg.rotation %}, rotated {{ pg.rotation }}°{% endif %}{% if pg.rotation_confidence == 'low' %} <span class="t-warn">? orientation uncertain</span>{% endif %}</span>
+        <button type="button" class="btn btn-quiet sm" data-post="/api/submission/{{ sub.id }}/rotate" data-body='{"page":{{ pi }},"degrees":270}' title="Rotate 90° counter-clockwise" aria-label="Rotate page {{ pi + 1 }} counter-clockwise">↺</button>
+        <button type="button" class="btn btn-quiet sm" data-post="/api/submission/{{ sub.id }}/rotate" data-body='{"page":{{ pi }},"degrees":180}' title="Rotate 180°" aria-label="Rotate page {{ pi + 1 }} 180 degrees">180°</button>
+        <button type="button" class="btn btn-quiet sm" data-post="/api/submission/{{ sub.id }}/rotate" data-body='{"page":{{ pi }},"degrees":90}' title="Rotate 90° clockwise" aria-label="Rotate page {{ pi + 1 }} clockwise">↻</button>
+      </div>
+      <div class="page-img">
+        <img src="/img/sheet/{{ sub.id }}/{{ pi }}?v={{ sel.page_v[pi] }}&w=1000" alt="Page {{ pi + 1 }}">
+        {% for v in sel.answers if v.a.page == pi and v.a.y_top is not none and v.a.y_bottom is not none %}
+        <a class="region r-{{ v.kind }}" href="#card-{{ v.a.id }}" data-aid="{{ v.a.id }}"
+           style="top:{{ v.a.y_top * 100 }}%;height:{{ (v.a.y_bottom - v.a.y_top) * 100 }}%"
+           title="Q{{ v.a.question }}: {{ STATUS_LABEL[v.kind] }}{% if v.open %}. {{ v.reasons|join('; ') }}{% endif %}">
+          <span>{{ STATUS_ICON[v.kind] }} Q{{ v.a.question }}</span></a>
+        {% endfor %}
+      </div>
+    </figure>
+    {% else %}
+    <p class="empty">This sheet has no page images.</p>
+    {% endfor %}
+  </section>
+
+  <section class="ws-cards" aria-label="Answers">
+    {% for v in sel.answers %}{% set a = v.a %}{% set q = v.q %}
+    <article class="card k-{{ v.kind }}{% if v.open %} is-open{% endif %}" id="card-{{ a.id }}" tabindex="0"
+             data-aid="{{ a.id }}" data-open="{{ 1 if v.open else 0 }}" aria-label="Question {{ a.question }}">
+      <header class="card-head">
+        <b class="card-q">Q{{ a.question }}</b>
+        {% if q %}<span class="muted sm">{{ q.type }}, {{ q.points|pts }} pt</span>{% endif %}
+        {% if v.open %}{{ ui.badge('review', small=true) }}{% else %}{{ ui.badge(v.kind, small=true) }}{% endif %}
+        {{ ui.manual(a) }}{% if v.resolved %} {{ ui.checked(a) }}{% endif %}
+        <span class="card-score num"><b>{{ a.points|pts }}</b> / {{ a.max_points|pts }}</span>
+      </header>
+      {% if v.reasons %}
+      <ul class="reasons{% if v.open %} open{% endif %}">{% for r in v.reasons %}<li>{{ r }}</li>{% endfor %}</ul>
+      {% endif %}
+      {% if v.typo_target %}<p class="card-typo">{{ ui.typo(a, v.typo_target) }}</p>{% endif %}
+      <div class="card-crop">
+        <img src="/img/answer/{{ a.id }}?v={{ sel.page_v[a.page] if a.page < sel.page_v|length else 0 }}&w=1200" alt="Handwriting for Q{{ a.question }}" loading="lazy">
+        {% if v.band %}<span class="band" style="top:{{ v.band.top }}%;height:{{ v.band.height }}%" aria-hidden="true"></span>{% endif %}
+      </div>
+      <div class="card-grid">
+        <div class="card-read">
+          <h3>Student wrote</h3>
+          {% for r in v.readers %}
+          {% set differs = (r.text or "")|lower|trim != (a.final_text or "")|lower|trim %}
+          <div class="reader-line{% if differs %} differs{% endif %}">
+            <span class="reader-text">{% if r.blank or not r.text %}<span class="muted">(blank)</span>{% else %}{{ r.text }}{% endif %}</span>
+            <span class="reader-name">{{ r.reader or ("reader " ~ loop.index) }}{% if r.confidence %}, {{ r.confidence }} confidence{% endif %}{% if differs %}, <span class="t-warn">≠ graded text</span>{% endif %}</span>
+            {% if r.crossed_out %}<span class="reader-extra">Crossed out: {% for x in r.crossed_out %}<s>{{ x }}</s>{% if not loop.last %}, {% endif %}{% endfor %}</span>{% endif %}
+            {% if r.hedges %}<span class="reader-extra">Hedges: {{ r.hedges|join(", ") }}</span>{% endif %}
+            {% if r.extra_text %}<span class="reader-extra">Extra: {{ r.extra_text }}</span>{% endif %}
+          </div>
+          {% else %}<p class="muted sm">No reader output stored.</p>{% endfor %}
+        </div>
+        <div class="card-key">
+          <h3>Answer key</h3>
+          {{ ui.key_answers(q, matched_answer(a), "sm") }}
+          {% if q and (q.prompt or q.options) %}
+          <details class="prompt"><summary>Question text</summary>
+            {{ q.prompt|md }}
+            {% if q.options %}<ol class="options">{% for o in q.options %}<li>{{ o }}</li>{% endfor %}</ol>{% endif %}
+          </details>
+          {% endif %}
+        </div>
+      </div>
+      <div class="card-edit">
+        <form class="text-form" data-post="/api/answer/{{ a.id }}/text">
+          <label><span class="sr">Graded text for Q{{ a.question }}</span>
+            <input name="text" value="{{ a.final_text }}" autocomplete="off" spellcheck="false" lang="ko" data-field="text" placeholder="(blank)"></label>
+          <button class="btn sm" type="submit"><kbd>E</kbd> Regrade</button>
+        </form>
+        <form class="points-form" data-post="/api/answer/{{ a.id }}/points">
+          <label><span class="sr">Points for Q{{ a.question }}</span>
+            <input name="points" type="number" step="0.25" min="0" max="{{ a.max_points }}" value="{{ a.points|pts }}" class="pts" data-field="points"></label>
+          <span class="muted sm">/ {{ a.max_points|pts }}</span>
+          <button class="btn sm" type="submit"><kbd>P</kbd> Set</button>
+        </form>
+      </div>
+      <div class="card-actions">
+        <button type="button" class="btn sm act-a" data-post="/api/answer/{{ a.id }}/accept" data-key="accept"{% if not v.open %} disabled title="Nothing to accept: this answer does not need a check"{% endif %}><kbd>A</kbd> Accept{% if v.accept_kind %} as {{ STATUS_LABEL[v.accept_kind]|lower }}{% endif %}</button>
+        <button type="button" class="btn sm act-c" data-post="/api/answer/{{ a.id }}/mark" data-body='{"status":"correct"}' data-key="correct"><kbd>C</kbd> <span aria-hidden="true">✓</span> Correct</button>
+        <button type="button" class="btn sm act-w" data-post="/api/answer/{{ a.id }}/mark" data-body='{"status":"wrong"}' data-key="wrong"><kbd>W</kbd> <span aria-hidden="true">✗</span> Wrong</button>
+        <button type="button" class="btn sm btn-quiet" data-post="/api/answer/{{ a.id }}/add-to-key" data-key="addkey"
+          {% if not a.final_text %}disabled{% endif %}
+          data-confirm="Add “{{ a.final_text }}” to the accepted answers for Q{{ a.question }} and regrade every sheet? Manual scores are kept."><kbd>+</kbd> Add to key</button>
+        {% if a.text_overridden or a.points_overridden or v.resolved %}
+        <button type="button" class="btn sm btn-quiet" data-post="/api/answer/{{ a.id }}/reset" data-key="reset"><kbd>R</kbd> Reset</button>
+        {% endif %}
+      </div>
+    </article>
+    {% else %}
+    <p class="empty">No answers were read from this sheet.</p>
+    {% endfor %}
+  </section>
+</div>
+
+{% else %}
+<div class="ws-nosheet">
+  <p>No sheet is matched to {{ student.name }}. If one of the sheets below is theirs, assign it here.</p>
+  {% for u in sel.free_sheets %}{% set fs = u.sub %}
+  <section class="unmatched">
+    <div class="header-crop"><img src="/img/sheet/{{ fs.id }}/0?y0=0&y1=0.14&w=900" alt="Header of sheet {{ fs.sheet_index + 1 }}" loading="lazy"></div>
+    <div class="unmatched-info">
+      <h3>Sheet {{ fs.sheet_index + 1 }} <span class="muted sm">score {{ u.score|pts }}</span></h3>
+      <dl class="readlist">{% for reader, rid, rname in u.headers %}<div><dt>{{ reader }}</dt><dd><span class="num">{{ rid or "—" }}</span> <span>{{ rname or "—" }}</span></dd></div>{% endfor %}</dl>
+      <button type="button" class="btn btn-primary" data-post="/api/submission/{{ fs.id }}/assign" data-body='{{ {"student_id": student.student_id}|tojson }}' data-sidebar>Assign this sheet to {{ student.name }}</button>
+      <a class="sm" href="/exam/{{ exam.id }}/students?s={{ fs.id }}" data-ws-query="s={{ fs.id }}">Look at the whole sheet</a>
+    </div>
+  </section>
+  {% else %}
+  <p class="muted">Every sheet is already matched to a student, so this student's sheet is probably not in the scan.</p>
+  {% endfor %}
+</div>
+{% endif %}
+</div>
