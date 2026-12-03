@@ -132,6 +132,7 @@
       </form>
     </section>
 
+    {% if is_open %}<p class="decide-hint"><span class="badge b-review sm"><span class="ico" aria-hidden="true">?</span>Needs check</span> confirm the <b>AUTO</b> verdict or pick the other one</p>{% endif %}
     <div class="actions" role="group" aria-label="Decide">
       <button type="button" class="act act-correct{% if verdict == 'correct' %} current{% endif %}" aria-pressed="{{ 'true' if verdict == 'correct' else 'false' }}"{% if accept_kind == 'correct' %} data-suggested title="The auto-grade says correct; press Enter or click to confirm"{% elif verdict == 'correct' %} title="Current verdict"{% endif %} data-post="/api/answer/{{ a.id }}/mark" data-body='{"status":"correct"}' data-next="after" data-key="correct">
         <kbd>C</kbd><span><span aria-hidden="true">✓</span> Correct{% if accept_kind == 'correct' %} <span class="vtag">auto</span>{% endif %}</span></button>

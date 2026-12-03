@@ -838,3 +838,5 @@ input.pts.current { border-color: var(--warn, #a86b00); box-shadow: 0 0 0 3px rg
 .vtag { display: inline-block; white-space: nowrap; }
 .act .vtag { margin-left: 6px; }
 .act > span { white-space: nowrap; }
+.decide-tag { align-self: center; margin-right: 2px; }
+.decide-hint { margin: 10px 0 6px; font-size: 13px; color: var(--warn); display: flex; align-items: center; gap: 8px; }

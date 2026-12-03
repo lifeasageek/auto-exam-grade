@@ -136,6 +136,7 @@
         </form>
       </div>
       <div class="card-actions">
+        {% if v.open %}<span class="badge b-review sm decide-tag" title="Confirm the AUTO verdict or pick the other one"><span class="ico" aria-hidden="true">?</span>Needs check</span>{% endif %}
         <button type="button" class="btn sm act-c{% if v.verdict == 'correct' %} current{% endif %}" aria-pressed="{{ 'true' if v.verdict == 'correct' else 'false' }}"{% if v.accept_kind == 'correct' %} data-suggested title="The auto-grade says correct; press Enter or click to confirm"{% elif v.verdict == 'correct' %} title="Current verdict"{% endif %} data-post="/api/answer/{{ a.id }}/mark" data-body='{"status":"correct"}' data-key="correct"><kbd>C</kbd> <span aria-hidden="true">✓</span> Correct{% if v.accept_kind == 'correct' %} <span class="vtag">auto</span>{% endif %}</button>
         <button type="button" class="btn sm act-w{% if v.verdict == 'wrong' %} current{% endif %}" aria-pressed="{{ 'true' if v.verdict == 'wrong' else 'false' }}"{% if v.accept_kind == 'wrong' %} data-suggested title="The auto-grade says wrong; press Enter or click to confirm"{% elif v.verdict == 'wrong' %} title="Current verdict"{% endif %} data-post="/api/answer/{{ a.id }}/mark" data-body='{"status":"wrong"}' data-key="wrong"><kbd>W</kbd> <span aria-hidden="true">✗</span> Wrong{% if v.accept_kind == 'wrong' %} <span class="vtag">auto</span>{% endif %}</button>
         <button type="button" class="btn sm btn-quiet" data-post="/api/answer/{{ a.id }}/add-to-key" data-key="addkey"
