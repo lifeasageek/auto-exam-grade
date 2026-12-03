@@ -69,8 +69,8 @@
   {% for x in cs.sessions %}
   {% set attn = (x.graded and x.pdf_changed) or x.key_changed or x.roster_changed or x.needs_reread or (x.pdfs and not x.graded) %}
   <tr class="srow{% if attn %} row-attn{% endif %}{% if not x.pdfs and not x.graded %} row-empty{% endif %}" id="date-{{ x.session }}">
-    <td class="sdate" data-label="Date"><b class="num">{{ x.session }}</b>{% if x.title %}<div class="muted sm">{{ x.title }}</div>{% endif %}</td>
-    <td data-label="Kind">{{ x.kind|capitalize }}</td>
+    <td class="sdate nowrap" data-label="Date"><b class="num">{{ x.session }}</b>{% if x.title and x.session not in x.title %}<div class="muted sm">{{ x.title }}</div>{% endif %}</td>
+    <td class="nowrap" data-label="Kind">{{ x.kind|capitalize }}</td>
     <td class="r num" data-label="Questions">{{ x.n_questions }}</td>
     <td class="spdfs" data-label="PDF"><div class="cell">
       {% for f in x.pdfs %}
