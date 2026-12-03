@@ -1,0 +1,143 @@
+{# Course hub content; re-rendered in place by GET /course/{id}/body. Context: app.load_course #}
+{% import "_jobctl.html" as jc %}
+{% set busy = job.state.state == 'running' or job.state.busy %}
+{% set sm = summary %}
+{% macro date_options(selected) -%}
+<option value="">— no date —</option>
+{% for n in session_names %}<option value="{{ n }}"{% if n == selected %} selected{% endif %}>{{ n }}</option>{% endfor %}
+{%- endmacro %}
+<div class="page-head course-head">
+  <div class="course-title">
+    <h1>{{ course_id }}</h1>
+    {% if sm %}<p class="muted sm course-facts">
+      <span><b class="num">{{ sm.sessions }}</b> date{{ "" if sm.sessions == 1 else "s" }} in the key</span>
+      <span><b class="num">{{ sm.graded }}</b> graded</span>
+      <span class="{{ 't-warn' if sm.checks else '' }}"><b class="num">{{ sm.checks }}</b> answer{{ "" if sm.checks == 1 else "s" }} to check</span>
+      <span><b class="num">{{ sm.roster }}</b> student{{ "" if sm.roster == 1 else "s" }} on the list</span>
+    </p>{% endif %}
+  </div>
+  {% if cs %}
+  <div class="jobctl course-actions">
+    <button type="button" class="btn btn-primary" data-job="sync" data-course-sync=""
+            title="Find the dates of new PDFs, grade new dates, re-read changed PDFs and apply answer-key.md / student-list.md changes"
+            {% if busy %}disabled{% endif %}><span aria-hidden="true">⟳</span> Sync all</button>
+    {% if cs.unassigned %}
+    <button type="button" class="btn" data-job="detect" data-course-detect
+            title="Read two sheets of each undated PDF with Claude and match them to the answer key"
+            {% if busy %}disabled{% endif %}>Find dates</button>
+    {% endif %}
+    <button type="button" class="btn" data-job="upload" data-course-upload aria-haspopup="dialog"
+            {% if busy %}disabled{% endif %}>Upload PDF…</button>
+  </div>
+  {% endif %}
+</div>
+
+{% if missing or error or (cs and cs.errors) %}
+<div class="errbox" role="alert">
+  {% if 'answer-key.md' in missing %}
+  <p><b>This folder has no <code>answer-key.md</code>.</b> Add it to <code>{{ course_dir }}/</code> (one <code>## date</code> section per quiz), then reload.</p>
+  {% endif %}
+  {% set other = missing|reject("equalto", "answer-key.md")|list %}
+  {% if other %}<p>Missing in <code>{{ course_dir }}/</code>: {% for m in other %}<code>{{ m }}</code>{% if not loop.last %}, {% endif %}{% endfor %}.
+    {% if 'student-list.md' in other %}Sheets cannot be matched to students without it.{% endif %}
+    {% if 'pdf/' in other %}Scans go into <code>pdf/</code>.{% endif %}</p>{% endif %}
+  {% if error %}<p><b>Could not read the course:</b> {{ error }}</p>{% endif %}
+  {% if cs and cs.errors %}<p><b>{{ plural(cs.errors|length, "problem") }} in the folder:</b></p>
+  <ul>{% for e in cs.errors %}<li>{{ e }}</li>{% endfor %}</ul>{% endif %}
+</div>
+{% endif %}
+
+{% if cs %}
+{% if sm.pending %}
+<div class="checkline pending">
+  <p class="checkline-main"><span class="ico" aria-hidden="true">⟳</span><span>Changes in the folder wait for a sync</span></p>
+  <span class="pills">{% for kind, text in sm.attention if kind != 'bad' %}<span class="pill pill-{{ kind }}">{{ text }}</span>{% endfor %}</span>
+  <button type="button" class="btn btn-primary" data-job="sync" data-course-sync="" {% if busy %}disabled{% endif %}>Sync all</button>
+</div>
+{% elif sm.graded %}
+<div class="checkline all-clear">
+  <p class="checkline-main"><span class="ico ok" aria-hidden="true">✓</span><span>Every date with a PDF is graded and up to date</span></p>
+</div>
+{% endif %}
+
+<p class="sourcebox sm"><b>The folder is the source.</b> Edit <code>{{ course_dir }}/answer-key.md</code> or <code>student-list.md</code>,
+  or drop scans into <code>pdf/</code>, then press <b>Sync all</b>. Corrections made in the dashboard are kept.</p>
+
+<table class="grid sessions">
+  <thead><tr><th>Date</th><th>Kind</th><th class="r">Questions</th><th>PDF</th><th>Status</th><th><span class="sr">Actions</span></th></tr></thead>
+  <tbody>
+  {% for x in cs.sessions %}
+  {% set attn = (x.graded and x.pdf_changed) or x.key_changed or x.roster_changed or x.needs_reread or (x.pdfs and not x.graded) %}
+  <tr class="srow{% if attn %} row-attn{% endif %}{% if not x.pdfs and not x.graded %} row-empty{% endif %}" id="date-{{ x.session }}">
+    <td class="sdate" data-label="Date"><b class="num">{{ x.session }}</b>{% if x.title %}<div class="muted sm">{{ x.title }}</div>{% endif %}</td>
+    <td data-label="Kind">{{ x.kind|capitalize }}</td>
+    <td class="r num" data-label="Questions">{{ x.n_questions }}</td>
+    <td class="spdfs" data-label="PDF"><div class="cell">
+      {% for f in x.pdfs %}
+      <div class="pdfrow">
+        <code title="{{ f.path }}">{{ f.name }}</code>
+        {% if f.pages < 0 %}<span class="t-bad sm">not a readable PDF</span>{% else %}<span class="muted sm nowrap">{{ f.pages }} p.</span>{% endif %}
+        <span class="how how-{{ f.how }}">{{ how_label(f) }}</span>
+        <select class="assign-sel" data-assign="{{ f.name }}" aria-label="Date for {{ f.name }}" title="Move {{ f.name }} to another date" {% if busy %}disabled{% endif %}>{{ date_options(x.session) }}</select>
+      </div>
+      {% else %}<span class="muted">—</span>{% endfor %}
+    </div></td>
+    <td class="sstatus" data-label="Status"><div class="cell">
+      <div class="sline">
+      {% if x.graded %}
+        <span class="sstat st-done"><span class="ico" aria-hidden="true">✓</span>Graded</span>
+        {% if x.sheets is not none %}<span class="num">{{ plural(x.sheets, "sheet") }}</span>{% endif %}
+        {% if x.needs_check %}<a class="count-check" href="/exam/{{ x.exam_id }}/students?show=check" title="Open the students that need checking"><span aria-hidden="true">?</span> {{ x.needs_check }} to check</a>
+        {% elif x.needs_check is not none %}<span class="t-ok sm">nothing to check</span>{% endif %}
+        {% if x.unmatched %}<a class="t-bad sm" href="/exam/{{ x.exam_id }}/students?show=check">! {{ x.unmatched }} without a student</a>{% endif %}
+      {% elif x.pdfs %}<span class="sstat st-todo"><span class="ico" aria-hidden="true">○</span>Not graded</span>
+      {% else %}<span class="sstat st-missing"><span class="ico" aria-hidden="true">—</span>No PDF</span>{% endif %}
+      </div>
+      {% if (x.graded and x.pdf_changed) or x.key_changed or x.key_edited or x.roster_changed or x.needs_reread %}
+      <div class="pills">
+        {% if x.graded and x.pdf_changed %}<span class="pill pill-warn sm" title="A PDF of this date was added, replaced or changed after grading">PDF changed</span>{% endif %}
+        {% if x.key_changed %}<span class="pill pill-warn sm" title="answer-key.md changed for this date; Sync applies it and regrades">key changed</span>{% endif %}
+        {% if x.key_edited %}<span class="pill pill-key sm" title="The answer key was edited in the dashboard; those edits are kept unless answer-key.md changes the same question">key edited here</span>{% endif %}
+        {% if x.roster_changed %}<span class="pill pill-warn sm" title="student-list.md changed; Sync re-matches the sheets">students changed</span>{% endif %}
+        {% if x.needs_reread %}<span class="pill pill-warn sm" title="The questions differ from those the sheets were read for; Sync reads them again">needs re-read</span>{% endif %}
+      </div>
+      {% endif %}
+      {% if x.last_synced %}<div class="muted sm">synced <span class="num">{{ x.last_synced|iso }}</span></div>{% endif %}
+    </div></td>
+    <td class="sact">
+      {% if x.graded and x.exam_id %}<a class="btn sm btn-open" href="/exam/{{ x.exam_id }}/students">Open</a>{% endif %}
+      {% if x.pdfs or x.graded %}<button type="button" class="btn sm" data-job="sync" data-course-sync="{{ x.session }}" {% if busy %}disabled{% endif %}>Sync this date</button>{% endif %}
+    </td>
+  </tr>
+  {% else %}
+  <tr><td colspan="6" class="muted">The answer key has no <code>## date</code> sections.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+
+{% if cs.unassigned %}
+<section class="unassigned" aria-labelledby="ua-h">
+  <h2 id="ua-h"><span class="t-warn" aria-hidden="true">?</span> PDFs without a date <span class="count">{{ cs.unassigned|length }}</span></h2>
+  <p class="hint">The sheets don't show the date. Pick it here, or press <b>Find dates</b> (or <b>Sync all</b>) to let Claude read two sheets of each PDF and match them to the answer key.</p>
+  <table class="grid ua-table">
+    <thead><tr><th>File</th><th class="r">Pages</th><th>Added</th><th>Suggestion</th><th>Date</th></tr></thead>
+    <tbody>
+    {% for f in cs.unassigned %}
+    <tr>
+      <td data-label="File"><div class="cell"><code title="{{ f.path }}">{{ f.name }}</code> <span class="muted sm nowrap">{{ f.size|mb }}</span></div></td>
+      <td class="r num" data-label="Pages">{% if f.pages < 0 %}<span class="t-bad">unreadable</span>{% else %}{{ f.pages }}{% endif %}</td>
+      <td class="num nowrap sm" data-label="Added">{{ f.mtime|ts }}</td>
+      <td data-label="Suggestion"><div class="cell">
+        {% set sg = f.suggestion or f.session %}{% set sgs = f.suggestion_score if f.suggestion else f.score %}
+        {% if sg %}looks like <b class="num">{{ sg }}</b>{% if sgs is not none %} <span class="muted">({{ (sgs * 100)|round|int }}% sure)</span>{% endif %}
+          <button type="button" class="btn sm" data-assign-pdf="{{ f.name }}" data-assign-session="{{ sg }}" {% if busy %}disabled{% endif %}>Use {{ short_date(sg) }}</button>
+        {% else %}<span class="muted">no suggestion</span>{% endif %}
+      </div></td>
+      <td data-label="Date"><select class="assign-sel" data-assign="{{ f.name }}" aria-label="Date for {{ f.name }}" {% if busy %}disabled{% endif %}>{{ date_options(none) }}</select></td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endif %}
+{% endif %}

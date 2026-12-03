@@ -8,6 +8,21 @@
 {% block content %}
 <aside class="ws-side" aria-label="Students">
   <div class="ws-side-head">
+    {% if job.mode == 'course' and job.dates %}
+    {% set ids = job.dates|map(attribute="exam_id")|list %}
+    {% set i = ids.index(exam.id) if exam.id in ids else -1 %}
+    {% set prev = job.dates[i - 1] if i > 0 else none %}
+    {% set nxt = job.dates[i + 1] if i >= 0 and i + 1 < job.dates|length else none %}
+    <nav class="dateswitch" aria-label="Quiz date">
+      {% if prev %}<a class="btn sm" href="/exam/{{ prev.exam_id }}/students" data-date-link title="Previous date: {{ prev.session }} (same student)" aria-label="Previous date {{ prev.session }}">‹</a>
+      {% else %}<span class="btn sm" aria-disabled="true">‹</span>{% endif %}
+      <select id="date-select" aria-label="Quiz date (keeps the selected student)">
+        {% for x in job.dates %}<option value="/exam/{{ x.exam_id }}/students"{% if x.exam_id == exam.id %} selected{% endif %}>{{ x.session }}{% if x.needs_check %}  · ? {{ x.needs_check }}{% endif %}</option>{% endfor %}
+      </select>
+      {% if nxt %}<a class="btn sm" href="/exam/{{ nxt.exam_id }}/students" data-date-link title="Next date: {{ nxt.session }} (same student)" aria-label="Next date {{ nxt.session }}">›</a>
+      {% else %}<span class="btn sm" aria-disabled="true">›</span>{% endif %}
+    </nav>
+    {% endif %}
     {{ jc.buttons(job, compact=true) }}
     <div class="chips" role="group" aria-label="Show">
       <button type="button" class="chip" data-show="" aria-pressed="{{ 'true' if not show else 'false' }}">All <span class="num" data-count="all">{{ counts.all }}</span></button>
@@ -40,6 +55,7 @@
     <span><kbd>+</kbd> add to key</span>
     <span><kbd>M</kbd> reviewed</span>
     <span><kbd>/</kbd> search</span>
+    {% if job.mode == 'course' and job.dates|length > 1 %}<span><kbd>[</kbd><kbd>]</kbd> date</span>{% endif %}
   </footer>
 </aside>
 <section class="ws-main" id="ws-main">
@@ -51,6 +67,7 @@
   "base": "/exam/" ~ exam.id ~ "/students",
   "key": sel.key if sel else "",
   "query": sel.row.query if sel and sel.row else "",
-  "show": show
+  "show": show,
+  "note": note
 }|tojson }}</script>
 {% endblock %}

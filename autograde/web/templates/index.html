@@ -1,33 +1,62 @@
 {% extends "base.html" %}
 {% import "_ui.html" as ui %}
-{% block title %}Exams | Auto-grade{% endblock %}
+{% block title %}Classes | Auto-grade{% endblock %}
 {% block page %}index{% endblock %}
 {% block content %}
-<h1>Exams</h1>
-{% if not rows %}
-<p class="empty">No exams yet. Run the grading pipeline on a scanned PDF, then reload this page.</p>
+<div class="page-head">
+  <h1>Classes</h1>
+  <span class="muted sm">one per folder in <code>{{ root }}/</code></span>
+</div>
+{% if not courses %}
+<p class="empty">No class folders in <code>{{ root }}/</code> yet. Create <code>{{ root }}/&lt;year&gt;-&lt;course&gt;/</code>
+  with <code>answer-key.md</code>, <code>student-list.md</code> and a <code>pdf/</code> folder for the scans, then reload this page.</p>
 {% endif %}
-<div class="exam-list">
-{% for r in rows %}
-  {% set exam = r.exam %}{% set spec = r.spec %}{% set st = r.st %}
-  <section class="exam-row">
-    <div class="exam-row-head">
-      <h2><a href="/exam/{{ exam.id }}">{{ exam.title }}</a></h2>
-      <span class="muted">{{ exam.id }}</span>
-    </div>
-    <div class="exam-row-body">
-      {% include "_examsummary.html" %}
-      <figure class="hist-fig">{{ st.hist }}<figcaption>Score distribution</figcaption></figure>
-    </div>
-    <div class="qstrip" aria-label="Per-question accuracy">
-      {% for qs in st.qstats %}
-      <a href="/exam/{{ exam.id }}/review?q={{ qs.q.id }}&unresolved=0" class="qchip{% if qs.suspect %} suspect{% endif %}"
-         title="Q{{ qs.q.id }}: {{ ((qs.acc or 0) * 100)|round|int }}% of decided answers correct{% if qs.suspect %}. Most students missed this; check the key.{% endif %}">
-        <b>Q{{ qs.q.id }}</b><span>{% if qs.suspect %}⚠ {% endif %}{{ ((qs.acc or 0) * 100)|round|int }}%</span>{% if qs.open %}<span class="t-warn">?{{ qs.open }}</span>{% endif %}{% if qs.typos %}<span class="typo-ink">✎{{ qs.typos }}</span>{% endif %}
-      </a>
-      {% endfor %}
-    </div>
-  </section>
+<div class="course-list">
+{% for c in courses %}{% set sm = c.summary %}
+  <a class="course-card{% if c.error or 'answer-key.md' in c.missing %} is-broken{% elif sm and sm.pending %} is-pending{% endif %}" href="/course/{{ c.id }}">
+    <span class="course-card-head">
+      <span class="course-name">{{ c.id }}</span>
+      <span class="course-go" aria-hidden="true">→</span>
+    </span>
+    {% if sm %}
+    <span class="cfacts">
+      <span><b class="num">{{ sm.sessions }}</b> date{{ "" if sm.sessions == 1 else "s" }}</span>
+      <span><b class="num">{{ sm.graded }}</b> graded</span>
+      <span class="{{ 't-warn' if sm.checks else '' }}"><b class="num">{{ sm.checks }}</b> to check</span>
+      <span><b class="num">{{ sm.roster }}</b> student{{ "" if sm.roster == 1 else "s" }}</span>
+    </span>
+    {% endif %}
+    {% if 'answer-key.md' in c.missing %}<span class="course-hint">Add <code>answer-key.md</code> (one <code>## date</code> section per quiz) to use this class.</span>{% endif %}
+    <span class="pills">
+      {% if c.missing %}<span class="pill {{ 'pill-bad' if 'answer-key.md' in c.missing else 'pill-warn' }}">missing {{ c.missing|join(", ") }}</span>{% endif %}
+      {% if c.error %}<span class="pill pill-bad">{{ c.error }}</span>{% endif %}
+      {% if sm %}
+        {% for kind, text in sm.attention %}<span class="pill pill-{{ kind }}">{{ text }}</span>{% endfor %}
+        {% if not sm.attention and not c.missing %}<span class="pill pill-ok">✓ up to date</span>{% endif %}
+      {% endif %}
+    </span>
+  </a>
 {% endfor %}
 </div>
+
+{% if rows %}
+<section class="legacy" aria-labelledby="legacy-h">
+  <h2 id="legacy-h">Other exams <span class="count">{{ rows|length }}</span></h2>
+  <p class="hint">Graded before the class folders, or from a folder that no longer exists.</p>
+  <table class="grid legacy-table">
+    <thead><tr><th>Exam</th><th>ID</th><th class="r">Sheets</th><th class="r">Need check</th><th class="r">Mean</th></tr></thead>
+    <tbody>
+    {% for r in rows %}{% set exam = r.exam %}{% set st = r.st %}
+    <tr>
+      <td><a href="/exam/{{ exam.id }}">{{ exam.title }}</a></td>
+      <td class="muted sm">{{ exam.id }}</td>
+      <td class="r num">{{ st.sheets }}</td>
+      <td class="r num">{% if st.open %}<a class="t-warn" href="/exam/{{ exam.id }}/students?show=check">? {{ st.open }}</a>{% else %}<span class="muted">0</span>{% endif %}</td>
+      <td class="r num">{{ st.mean|pts if st.mean is not none else "—" }}<span class="muted"> / {{ st.max_total|pts }}</span></td>
+    </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% endif %}
 {% endblock %}

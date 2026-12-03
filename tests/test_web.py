@@ -37,7 +37,7 @@ def env(tmp_path, monkeypatch):
     db_path = tmp_path / "t.db"
     demo.seed_demo(db_path, tmp_path / "pages")
     engine = dbm.get_engine(db_path)
-    client = TestClient(create_app(db_path))
+    client = TestClient(create_app(db_path, input_root=tmp_path / "input"))  # never the real input-data/
     return client, engine
 
 
@@ -649,9 +649,484 @@ def test_exam_actions_require_login_when_password_set(tmp_path, monkeypatch):
     monkeypatch.setenv("AUTOGRADE_PASSWORD", "invented-test-password")
     db_path = tmp_path / "t.db"
     demo.seed_demo(db_path, tmp_path / "pages")
-    client = TestClient(create_app(db_path))
+    client = TestClient(create_app(db_path, input_root=tmp_path / "input"))
     assert client.post(f"/api/exam/{EID}/regrade").status_code == 401
     assert client.get(f"/api/exam/{EID}/job").status_code == 401
     r = client.post(f"/api/exam/{EID}/reread", files={"pdf": ("a.pdf", PDF_BYTES, "application/pdf")})
     assert r.status_code == 401
     assert not (tmp_path / "uploads").exists()
+
+
+# ------------------------------------------------------------------ courses (input-data/<course>/)
+# autograde.sources is built separately: every test swaps in this invented stand-in.
+
+import sys  # noqa: E402
+import types  # noqa: E402
+from dataclasses import dataclass, field  # noqa: E402
+
+COURSE = "2026-test-course"
+D1, D2, D3, D4 = "2026-11-17", "2026-11-19", "2026-11-24", "2026-12-01"
+EID2 = "demo-quiz-4"
+
+
+@dataclass
+class FakePdf:
+    name: str
+    path: str = ""
+    sha256: str = ""
+    size: int = 123456
+    mtime: float = 1764500000.0
+    pages: int = 24
+    session: str | None = None
+    how: str = "none"
+    score: float | None = None
+    suggestion: str | None = None
+    suggestion_score: float | None = None
+    assigned_sha256: str | None = None
+
+
+@dataclass
+class FakeSession:
+    session: str
+    exam_id: str
+    title: str = ""
+    kind: str = "quiz"
+    n_questions: int = 5
+    pdfs: list = field(default_factory=list)
+    graded: bool = False
+    pdf_changed: bool = False
+    key_changed: bool = False
+    key_edited: bool = False
+    roster_changed: bool = False
+    sheets: int | None = None
+    needs_check: int | None = None
+    last_synced: str | None = None
+    needs_reread: bool = False
+    unmatched: int | None = None
+    sources: list = field(default_factory=list)
+
+
+@dataclass
+class FakeCourse:
+    course_id: str
+    path: str
+    sessions: list
+    unassigned: list
+    roster_size: int
+    roster_changed: bool = False
+    errors: list = field(default_factory=list)
+    pdfs: list = field(default_factory=list)
+
+
+class FakeSources:
+    """In-memory stand-in for autograde.sources with an invented course."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.calls: list[tuple] = []
+        self.gate = threading.Event()
+        self.error: BaseException | None = None
+        self.sync_result = {"sessions": {D1: {"actions": ["reread"], "stats": {"carried": 2, "reopened": 1},
+                                              "error": None},
+                                         D2: {"actions": ["graded"], "stats": {"sheets": 27}, "error": None},
+                                         D4: {"actions": ["key_updated"], "stats": {}, "error": None}},
+                            "detected": {"SCAN0009.PDF": {"session": D3, "score": 0.8}}, "errors": []}
+        cdir = root / COURSE
+        (cdir / "pdf").mkdir(parents=True)
+        (cdir / "answer-key.md").write_text("## 2026-11-17\n", encoding="utf-8")
+        (cdir / "student-list.md").write_text("", encoding="utf-8")
+        (root / "2025-old-course").mkdir()  # a folder without answer-key.md
+        (root / ".hidden").mkdir()
+        (root / "notes.txt").write_text("x")
+        self.state = FakeCourse(COURSE, str(cdir), sessions=[
+            FakeSession(D1, EID, title="Quiz 11-17", pdfs=[FakePdf("quiz-2026-11-17.pdf", session=D1, how="filename")],
+                        graded=True, sheets=12, needs_check=3, pdf_changed=True, key_edited=True,
+                        unmatched=1, last_synced="2026-11-18T01:02:00+00:00"),
+            FakeSession(D2, EID2, title="Quiz 11-19", pdfs=[FakePdf("SCAN0001.PDF", session=D2, how="detected", score=0.87)],
+                        graded=True, sheets=0, needs_check=0, key_changed=True, roster_changed=True,
+                        needs_reread=True),
+            FakeSession(D3, "c-" + D3, pdfs=[FakePdf("SCAN0002.PDF", session=D3, how="assigned")]),
+            FakeSession(D4, "c-" + D4),
+        ], unassigned=[FakePdf("SCAN0003.PDF", suggestion=D4, suggestion_score=0.42), FakePdf("SCAN0004.PDF")],
+            roster_size=14, roster_changed=True, errors=["answer-key.md: Q3 in 2026-12-01 has no answer"])
+        self.exam_map = {EID: (COURSE, D1), EID2: (COURSE, D2)}
+        m = types.ModuleType("autograde.sources")
+        m.DEFAULT_ROOT = "input-data"
+        m.PdfFile, m.SessionState, m.CourseState = FakePdf, FakeSession, FakeCourse
+        for name in ("list_courses", "exam_id_for", "course_of", "course_state", "assign_pdf",
+                     "detect_sessions", "sync", "save_upload"):
+            setattr(m, name, getattr(self, name))
+        self.module = m
+
+    def list_courses(self, root):
+        return [COURSE]
+
+    def exam_id_for(self, course_id, session):
+        return f"{course_id}-{session}"
+
+    def course_of(self, db_path, exam_id, root="input-data"):
+        assert Path(root) == self.root  # the app passes its input root
+        return self.exam_map.get(exam_id)
+
+    def course_state(self, db_path, root, course_id):
+        assert Path(root) == self.root and course_id == COURSE
+        return self.state
+
+    def _all_pdfs(self):
+        return [p for s in self.state.sessions for p in s.pdfs] + list(self.state.unassigned)
+
+    def assign_pdf(self, db_path, root, course_id, pdf_name, session):
+        self.calls.append(("assign", pdf_name, session))
+        pdf = next(p for p in self._all_pdfs() if p.name == pdf_name)
+        for s in self.state.sessions:
+            if pdf in s.pdfs:
+                s.pdfs.remove(pdf)
+        if pdf in self.state.unassigned:
+            self.state.unassigned.remove(pdf)
+        pdf.session, pdf.how = session, "assigned" if session else "none"
+        if session:
+            next(s for s in self.state.sessions if s.session == session).pdfs.append(pdf)
+        else:
+            self.state.unassigned.append(pdf)
+
+    def detect_sessions(self, db_path, root, course_id, pdf_names=None, *, readers=None, progress=None,
+                        errors=None):
+        self.calls.append(("detect", pdf_names))
+        progress("detect SCAN0003.PDF", 1, 2)
+        assert self.gate.wait(10)
+        errors.append("detect SCAN0005.PDF: RuntimeError: read failed")
+        return {"SCAN0003.PDF": (D4, 0.91), "SCAN0004.PDF": (None, 0.1)}
+
+    def sync(self, db_path, root, course_id, *, sessions=None, readers=None, work_dir=None, progress=None,
+             detect=True):
+        self.calls.append(("sync", sessions, detect, Path(work_dir)))
+        progress(f"{D1}: read", 4, 9)
+        assert self.gate.wait(10)
+        if self.error:
+            raise self.error
+        return self.sync_result
+
+    def save_upload(self, root, course_id, src, *, session, replace, db_path=None):
+        assert db_path is not None
+        data = Path(src).read_bytes()
+        if not data.startswith(b"%PDF-"):
+            raise ValueError("not a PDF")
+        dest = Path(root) / course_id / "pdf" / Path(src).name
+        dest.write_bytes(data)
+        self.calls.append(("upload", dest.name, session, replace))
+        return dest
+
+
+@pytest.fixture()
+def course(env, tmp_path, monkeypatch):
+    """The demo app plus an invented course whose first date is the demo exam."""
+    client, engine = env
+    fake = FakeSources(tmp_path / "input")
+    monkeypatch.setitem(sys.modules, "autograde.sources", fake.module)
+    with _session(engine) as s:  # a second date of the course with the same roster, no sheets yet
+        ex = s.get(dbm.Exam, EID)
+        s.add(dbm.Exam(id=EID2, title="Quiz 11-19", kind=ex.kind, spec_json=ex.spec_json))
+        for sid, name in demo.ROSTER:
+            s.add(dbm.Student(exam_id=EID2, student_id=sid, name=name))
+        s.commit()
+    yield client, engine, fake
+    fake.gate.set()  # never leave a job thread waiting
+
+
+def _wait_course_job(client, state, timeout=5.0):
+    end = time.monotonic() + timeout
+    while True:
+        j = client.get(f"/api/course/{COURSE}/job").json()
+        if j["state"] == state or time.monotonic() > end:
+            return j
+        time.sleep(0.02)
+
+
+def test_home_lists_course_folders_and_other_exams(course):
+    client, engine, fake = course
+    html = client.get("/").text
+    assert html.index(COURSE) < html.index("2025-old-course")  # newest folder first
+    assert f'href="/course/{COURSE}"' in html and 'href="/course/2025-old-course"' in html
+    assert "missing answer-key.md, student-list.md, pdf/" in html
+    assert ".hidden" not in html and "notes.txt" not in html
+    card = html.split(f'href="/course/{COURSE}"')[1].split("</a>")[0]
+    for text in ("2 PDFs need a date", "1 date not graded yet", "answer key changed: 11-19",
+                 "student list changed", "PDF changed: 11-17", "1 problem with the files"):
+        assert text in card, text
+    assert ">4</b> dates" in card and ">2</b> graded" in card and ">3</b> to check" in card and ">14</b> students" in card
+    # the demo exams belong to the course: no "Other exams" section
+    assert "Other exams" not in html
+    fake.exam_map.clear()
+    fake.state.sessions = []
+    html = client.get("/").text
+    assert "Other exams" in html and f'href="/exam/{EID}"' in html
+
+
+def test_home_without_course_support_still_lists_exams(env, tmp_path, monkeypatch):
+    client, engine = env
+    monkeypatch.setitem(sys.modules, "autograde.sources", None)  # import fails
+    (tmp_path / "input" / "2026-x").mkdir(parents=True)
+    (tmp_path / "input" / "2026-x" / "answer-key.md").write_text("## TBA\n")
+    html = client.get("/").text
+    assert "2026-x" in html and "course support is not installed" in html and f"/exam/{EID}" in html
+    assert client.get(f"/exam/{EID}/students").status_code == 200
+
+
+def test_course_page_shows_sessions_pdfs_and_unassigned(course):
+    client, engine, fake = course
+    r = client.get(f"/course/{COURSE}")
+    assert r.status_code == 200
+    html = r.text
+    rows = html.split('<tbody>')[1].split('</tbody>')[0]
+    assert [rows.index(d) for d in (D1, D2, D3, D4)] == sorted(rows.index(d) for d in (D1, D2, D3, D4))
+    d1 = rows.split(f'id="date-{D1}"')[1].split("</tr>")[0]
+    assert "Graded" in d1 and "12 sheets" in d1 and "3 to check" in d1 and "PDF changed" in d1
+    assert "key edited here" in d1 and f'href="/exam/{EID}/students"' in d1 and "from file name" in d1
+    assert "1 without a student" in d1 and "synced <span class=\"num\">2026-11-1" in d1 and "T01:02" not in d1
+    assert f'data-course-sync="{D1}"' in d1 and 'data-assign="quiz-2026-11-17.pdf"' in d1
+    d2 = rows.split(f'id="date-{D2}"')[1].split("</tr>")[0]
+    assert "detected 87%" in d2 and "key changed" in d2 and "students changed" in d2 and "nothing to check" in d2
+    assert "needs re-read" in d2
+    d3 = rows.split(f'id="date-{D3}"')[1].split("</tr>")[0]
+    assert "Not graded" in d3 and "set by hand" in d3 and "row-attn" in html.split(f'id="date-{D3}"')[0][-200:]
+    d4 = rows.split(f'id="date-{D4}"')[1].split("</tr>")[0]
+    assert "No PDF" in d4 and "data-course-sync" not in d4 and "Open" not in d4
+    ua = html.split('id="ua-h"')[1]
+    assert "PDFs without a date" in ua and "SCAN0003.PDF" in ua and "SCAN0004.PDF" in ua
+    assert "looks like" in ua and "42% sure" in ua and f'data-assign-session="{D4}"' in ua and "no suggestion" in ua
+    assert "Q3 in 2026-12-01 has no answer" in html.split('class="errbox"')[1]
+    assert "Sync all" in html and "Find dates" in html and "Upload PDF" in html and 'id="upload-dialog"' in html
+    assert "The folder is the source." in html and "answer-key.md" in html
+    assert "Changes in the folder wait for a sync" in html
+    assert f'aria-current="page">{COURSE}<' in html  # breadcrumb
+    data = json.loads(html.split('<script id="job-data" type="application/json">')[1].split("</script>")[0])
+    assert data["key"] == f"course:{COURSE}" and data["urls"]["sync"] == f"/api/course/{COURSE}/sync"
+    j = client.get(f"/course/{COURSE}/body").json()
+    assert "SCAN0003.PDF" in j["html"] and "<html" not in j["html"] and j["state"]["state"] == "idle"
+
+
+def test_course_page_for_broken_or_unknown_folder(course):
+    client, engine, fake = course
+    r = client.get("/course/2025-old-course")
+    assert r.status_code == 200 and "has no <code>answer-key.md</code>" in r.text and "Sync all" not in r.text
+    assert client.get("/course/nope").status_code == 404
+    assert client.get("/course/.hidden").status_code == 404
+    assert client.get("/course/..%2Fsecret").status_code == 404
+    assert client.post("/api/course/2025-old-course/sync").status_code == 400
+    assert client.get("/api/course/nope/job").status_code == 404
+
+
+def test_course_assign_pdf(course):
+    client, engine, fake = course
+    r = client.post(f"/api/course/{COURSE}/assign", json={"pdf": "SCAN0004.PDF", "session": D4})
+    assert r.status_code == 200 and r.json() == {"ok": True, "pdf": "SCAN0004.PDF", "session": D4}
+    assert fake.calls[-1] == ("assign", "SCAN0004.PDF", D4)
+    assert "SCAN0004.PDF" in client.get(f"/course/{COURSE}").text.split(f'id="date-{D4}"')[1].split("</tr>")[0]
+    assert client.post(f"/api/course/{COURSE}/assign", json={"pdf": "SCAN0001.PDF", "session": None}).status_code == 200
+    assert fake.calls[-1] == ("assign", "SCAN0001.PDF", None)
+    assert client.post(f"/api/course/{COURSE}/assign", json={"pdf": "nope.pdf", "session": D1}).status_code == 404
+    assert client.post(f"/api/course/{COURSE}/assign", json={"pdf": "SCAN0004.PDF", "session": "2030-01-01"}).status_code == 400
+
+
+def test_course_sync_job_lifecycle_and_busy(course, fake_rerun, tmp_path):
+    client, engine, fake = course
+    assert client.get(f"/api/course/{COURSE}/job").json() == {"state": "idle"}
+    assert client.post(f"/api/course/{COURSE}/sync", json={"sessions": ["2030-01-01"]}).status_code == 400
+    assert client.post(f"/api/course/{COURSE}/sync", json={"sessions": "x"}).status_code == 400
+    r = client.post(f"/api/course/{COURSE}/sync")
+    assert r.status_code == 200 and r.json()["job"]["kind"] == "sync"
+    j = _wait_course_job(client, "running")
+    for _ in range(100):
+        if j["phase"] != "starting":
+            break
+        time.sleep(0.02)
+        j = client.get(f"/api/course/{COURSE}/job").json()
+    assert (j["phase"], j["done"], j["total"], j["course"]) == (f"{D1}: read", 4, 9, COURSE)
+    # one job at a time, and the course's exams are locked while it syncs
+    assert client.post(f"/api/course/{COURSE}/sync").status_code == 409
+    assert client.post(f"/api/course/{COURSE}/detect").status_code == 409
+    assert client.post(f"/api/course/{COURSE}/assign", json={"pdf": "SCAN0004.PDF", "session": D4}).status_code == 409
+    assert client.post(f"/api/exam/{EID}/regrade").status_code == 409
+    r = client.post(f"/api/course/{COURSE}/upload", files={"pdf": ("a.pdf", PDF_BYTES, "application/pdf")})
+    assert r.status_code == 409 and "sync of 2026-test-course" in r.json()["detail"]
+    # exam pages of the course follow the course job
+    assert client.get(f"/api/exam/{EID}/job").json()["state"] == "running"
+    page = client.get(f"/exam/{EID}/students").text
+    assert f'"job": "/api/course/{COURSE}/job"' in page and "disabled" in page.split('data-job="reread"')[1][:300]
+    # a legacy exam elsewhere is told who is busy
+    fake.exam_map.pop(EID2)
+    assert "sync of 2026-test-course" in client.get(f"/api/exam/{EID2}/job").json()["busy"]
+    assert client.post(f"/api/exam/{EID2}/reread").status_code == 409
+    fake.gate.set()
+    j = _wait_course_job(client, "done")
+    assert j["stats"]["summary"] == ["SCAN0009.PDF → 11-24 (80%)",
+                                     "11-17: re-read, 2 corrections kept, 1 sent back to check",
+                                     "11-19: graded 27 sheets", "12-01: key updated"]
+    assert fake.calls[0] == ("sync", None, True, tmp_path / "runs")
+    assert client.post(f"/api/course/{COURSE}/sync", json={"sessions": [D2]}).status_code == 200
+    assert _wait_course_job(client, "done")["sessions"] == [D2]
+    assert fake.calls[-1][:3] == ("sync", [D2], False)  # one date: no date detection
+
+
+def test_course_sync_failure(course):
+    client, engine, fake = course
+    fake.error = RuntimeError("claude CLI exited with status 1")
+    fake.gate.set()
+    assert client.post(f"/api/course/{COURSE}/sync").status_code == 200
+    j = _wait_course_job(client, "failed")
+    assert "claude CLI exited" in j["error"]
+    fake.error = None
+    assert client.post(f"/api/course/{COURSE}/sync").status_code == 200  # slot freed
+
+
+def test_course_detect_job(course):
+    client, engine, fake = course
+    assert client.post(f"/api/course/{COURSE}/detect", json={"pdfs": ["nope.pdf"]}).status_code == 400
+    fake.gate.set()
+    r = client.post(f"/api/course/{COURSE}/detect")
+    assert r.status_code == 200 and r.json()["job"]["kind"] == "detect"
+    j = _wait_course_job(client, "done")
+    assert j["stats"]["summary"] == ["SCAN0003.PDF → 12-01 (91%)", "SCAN0004.PDF: no date found",
+                                     "detect SCAN0005.PDF: RuntimeError: read failed"]
+    assert fake.calls[-1] == ("detect", None)
+    fake.state.unassigned = []
+    assert client.post(f"/api/course/{COURSE}/detect").status_code == 400
+
+
+def test_course_upload_saves_into_pdf_folder(course, tmp_path):
+    client, engine, fake = course
+    url = f"/api/course/{COURSE}/upload"
+    pdf_dir = tmp_path / "input" / COURSE / "pdf"
+    incoming = tmp_path / "uploads" / ".incoming"
+    r = client.post(url, files={"pdf": ("notes.pdf", b"hello, not a pdf", "application/pdf")})
+    assert r.status_code == 400 and "not a PDF" in r.json()["detail"]
+    assert client.post(url, data={"session": D1}).status_code == 400  # no file
+    r = client.post(url, files={"pdf": ("a.pdf", PDF_BYTES, "application/pdf")}, data={"session": "2030-01-01"})
+    assert r.status_code == 400
+    r = client.post(url, files={"pdf": ("a.pdf", PDF_BYTES, "application/pdf")}, data={"replace": "1"})
+    assert r.status_code == 400 and "date" in r.json()["detail"]
+    assert not list(pdf_dir.iterdir())
+    r = client.post(url, files={"pdf": ("../../evil name.pdf", PDF_BYTES, "application/pdf")},
+                    data={"session": D3, "replace": "0"})
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert j["job"] is None and j["session"] == D3 and j["replace"] is False and "evil" not in j["saved"]
+    assert fake.calls[-1] == ("upload", j["saved"], D3, False)
+    assert (pdf_dir / j["saved"]).read_bytes() == PDF_BYTES
+    assert not [p for p in incoming.iterdir()]  # temp file removed
+    fake.gate.set()
+    r = client.post(url, files={"pdf": ("b.pdf", PDF_BYTES, "application/pdf")},
+                    data={"session": D3, "replace": "1", "sync": "1"})
+    assert r.status_code == 200 and r.json()["job"]["sessions"] == [D3]
+    assert fake.calls[-2][2:] == (D3, True) and fake.calls[-1][:2] == ("sync", [D3])
+    assert _wait_course_job(client, "done")["state"] == "done"
+    r = client.post(url, files={"pdf": ("c.pdf", PDF_BYTES, "application/pdf")}, data={"sync": "1"})
+    assert r.json()["job"]["sessions"] == []  # no date: a full sync finds it
+    _wait_course_job(client, "done")
+
+
+def test_course_upload_size_limit(course, tmp_path, monkeypatch):
+    from autograde.web import app as appmod
+    client, engine, fake = course
+    monkeypatch.setattr(appmod, "MAX_UPLOAD", 64)
+    r = client.post(f"/api/course/{COURSE}/upload", files={"pdf": ("big.pdf", PDF_BYTES + b"0" * 2000, "application/pdf")})
+    assert r.status_code == 413
+    assert not list((tmp_path / "input" / COURSE / "pdf").iterdir())
+
+
+def test_exam_breadcrumb_and_date_switcher_keep_student(course):
+    client, engine, fake = course
+    sid, name = demo.ROSTER[4]
+    html = client.get(f"/exam/{EID}/students?sid={sid}").text
+    crumbs = html.split('class="crumbs"')[1].split("</nav>")[0]
+    assert f'href="/course/{COURSE}"' in crumbs and "›" in crumbs and D1 in crumbs
+    sw = html.split('class="dateswitch"')[1].split("</nav>")[0]
+    assert f'value="/exam/{EID}/students" selected' in sw and f'value="/exam/{EID2}/students"' in sw
+    assert f'href="/exam/{EID2}/students" data-date-link' in sw and "· ? 3" in sw
+    for url in (f"/exam/{EID}", f"/exam/{EID}/review", f"/exam/{EID}/key", f"/exam/{EID}/log"):
+        assert f'href="/course/{COURSE}"' in client.get(url).text, url
+    # the switcher's target keeps the student (?sid=)
+    other = client.get(f"/exam/{EID2}/students?sid={sid}").text
+    data = json.loads(other.split('<script id="ws-data" type="application/json">')[1].split("</script>")[0])
+    assert data["key"] == f"st:{sid}" and data["note"] == ""
+    assert name in other.split('id="ws-main"')[1]
+    # a student not on that date's roster: the page still opens, with a note
+    with _session(engine) as s:
+        for st in s.exec(select(dbm.Student).where(dbm.Student.exam_id == EID2, dbm.Student.student_id == sid)):
+            s.delete(st)
+        s.commit()
+    r = client.get(f"/exam/{EID2}/students?sid={sid}")
+    assert r.status_code == 200 and "not on the roster" in r.text
+    # exams outside a course keep the old header
+    fake.exam_map.clear()
+    html = client.get(f"/exam/{EID}/students").text
+    assert 'class="crumbs"' not in html and 'class="dateswitch"' not in html and "Re-read PDF" in html
+
+
+def test_course_exam_reread_runs_a_sync_of_that_date(course, fake_rerun, tmp_path):
+    client, engine, fake = course
+    html = client.get(f"/exam/{EID}").text
+    assert "Sync this date…" in html and "Re-read PDF" not in html and f"Sync {D1}" in html
+    assert "quiz-2026-11-17.pdf" in html and "Replace this date's PDF" in html
+    fake.gate.set()
+    r = client.post(f"/api/exam/{EID}/reread")
+    assert r.status_code == 200 and r.json()["job"]["kind"] == "sync" and r.json()["job"]["sessions"] == [D1]
+    assert _wait_course_job(client, "done")["state"] == "done"
+    assert fake.calls[-1][:3] == ("sync", [D1], False) and not fake_rerun["calls"]
+    r = client.post(f"/api/exam/{EID}/reread", files={"pdf": ("x.pdf", PDF_BYTES, "application/pdf")},
+                    data={"replace": "0"})
+    assert r.status_code == 200 and r.json()["saved"]
+    assert fake.calls[-2][2:] == (D1, False) and fake.calls[-1][:2] == ("sync", [D1])
+    _wait_course_job(client, "done")
+    r = client.post(f"/api/exam/{EID}/reread", files={"pdf": ("y.pdf", PDF_BYTES, "application/pdf")})
+    assert r.status_code == 200 and fake.calls[-2][2:] == (D1, True)  # replace is the default here
+    _wait_course_job(client, "done")
+    assert not list((tmp_path / "uploads").glob(f"{EID}/*"))  # nothing in the legacy upload folder
+
+
+def test_history_shows_sync_rows_readably(course):
+    client, engine, fake = course
+    with _session(engine) as s:
+        dbm.record_change(s, exam_id=EID, entity="exam", entity_id=EID, field="sync", old="",
+                          new="rerun", note="PDF changed: 12 sheets, corrections 2 carried")
+        s.commit()
+    html = client.get(f"/exam/{EID}/log").text
+    row = html.split("Sync from files")[1].split("</tr>")[0]
+    assert "re-read" in row and "corrections 2 carried" in row and f'href="/course/{COURSE}"' in html.split("Sync from files")[0][-200:]
+
+
+def test_describe_sync_wording():
+    from autograde.web.app import describe_sync, log_value
+    assert describe_sync({}) == ["Everything was already up to date."]
+    assert describe_sync({"sessions": {"2026-11-17": {"actions": ["run"], "stats": {"sheets": 3, "matched": 3},
+                                                      "error": None},
+                                       "2026-11-19": {"actions": ["key_merged", "regraded"],
+                                                      "stats": {"key_questions_changed": 1, "regrade_changed": 4},
+                                                      "error": None}}}) == [
+        "11-17: graded 3 sheets", "11-19: key updated, regraded, 1 question changed in the key, 4 answers regraded"]
+    got = describe_sync({"sessions": {"2026-11-17": {"actions": [{"action": "reread", "detail": "1 PDF"}],
+                                                     "stats": {"carried": 1}, "error": None},
+                                      "2026-11-19": {"actions": [], "stats": {}, "error": None},
+                                      "TBA": {"actions": [], "stats": {}, "error": "no PDF"}},
+                         "errors": ["student-list.md: line 3 has no name"]})
+    assert got == ["11-17: re-read (1 PDF), 1 correction kept", "TBA: failed (no PDF)",
+                   "student-list.md: line 3 has no name"]
+    assert log_value('{"sheets": 3, "carried": 1}') == "sheets 3, carried 1"
+    assert log_value("plain text") == "plain text"
+
+
+def test_course_endpoints_require_login(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOGRADE_PASSWORD", "invented-test-password")
+    fake = FakeSources(tmp_path / "input")
+    monkeypatch.setitem(sys.modules, "autograde.sources", fake.module)
+    db_path = tmp_path / "t.db"
+    demo.seed_demo(db_path, tmp_path / "pages")
+    client = TestClient(create_app(db_path, input_root=tmp_path / "input"))
+    assert client.get(f"/course/{COURSE}", follow_redirects=False).status_code in (303, 307, 401)
+    assert client.get(f"/course/{COURSE}/body").status_code == 401
+    assert client.get(f"/api/course/{COURSE}/job").status_code == 401
+    for path in ("sync", "detect", "assign"):
+        assert client.post(f"/api/course/{COURSE}/{path}", json={}).status_code == 401, path
+    r = client.post(f"/api/course/{COURSE}/upload", files={"pdf": ("a.pdf", PDF_BYTES, "application/pdf")})
+    assert r.status_code == 401
+    assert not fake.calls and not list((tmp_path / "input" / COURSE / "pdf").iterdir())

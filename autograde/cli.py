@@ -223,11 +223,12 @@ def ingest(pdf: Path = typer.Option(..., exists=True), out: Path = typer.Option(
 
 
 @app.command()
-def serve(db: Path = typer.Option(Path("data/grades.db")), host: str = "127.0.0.1", port: int = 8000):
+def serve(db: Path = typer.Option(Path("data/grades.db")), host: str = "127.0.0.1", port: int = 8000,
+          input_root: Path = typer.Option(Path("input-data"), "--input", help="folder of course folders")):
     """Start the review dashboard."""
     from .web.app import serve as serve_app
 
-    serve_app(str(db), host, port)
+    serve_app(str(db), host, port, input_root=str(input_root))
 
 
 if __name__ == "__main__":

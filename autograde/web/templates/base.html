@@ -10,8 +10,17 @@
 <body data-page="{% block page %}{% endblock %}">
 <header class="topbar">
   <a class="brand" href="/"><span class="brand-mark" aria-hidden="true">✓</span>Auto-grade</a>
+  {% set cc = exam_course(exam.id) if exam else none %}
   {% if exam %}
+  {% if cc %}
+  <nav class="crumbs" aria-label="Breadcrumb">
+    {% if cc.exists %}<a href="/course/{{ cc.id }}">{{ cc.id }}</a>{% else %}<span>{{ cc.id }}</span>{% endif %}
+    <span class="crumb-sep" aria-hidden="true">›</span>
+    <a class="exam-name" href="/exam/{{ exam.id }}" title="{{ exam.title }}">{{ cc.session }}</a>
+  </nav>
+  {% else %}
   <a class="exam-name" href="/exam/{{ exam.id }}">{{ exam.title }}</a>
+  {% endif %}
   <nav class="tabs" aria-label="Exam sections">
     {% set t = tab %}
     <a href="/exam/{{ exam.id }}" {% if t == 'overview' %}aria-current="page"{% endif %}>Overview</a>
@@ -21,6 +30,8 @@
     <a href="/exam/{{ exam.id }}/log" {% if t == 'log' %}aria-current="page"{% endif %}>History</a>
     <a href="/exam/{{ exam.id }}/export.csv" download>Download CSV</a>
   </nav>
+  {% elif course_id %}
+  <nav class="crumbs" aria-label="Breadcrumb"><a href="/course/{{ course_id }}" aria-current="page">{{ course_id }}</a></nav>
   {% endif %}
 </header>
 <div id="flash" role="status" aria-live="polite" hidden></div>

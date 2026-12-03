@@ -1,19 +1,47 @@
-{# "Regrade all" and "Re-read PDF" controls. `job` comes from app.job_ctx: pdf, state, urls. #}
+{# "Regrade all" and "Re-read PDF" (or, for an exam of a course, "Sync this date") controls.
+   `job` comes from app.job_ctx: mode ("exam" | "course"), pdf, state, urls; course mode adds
+   course, sess (SessionState), dates, error. #}
 
 {% macro buttons(job, compact=false) -%}
-{% set busy = job.state.state == 'running' or job.state.busy_exam %}
+{% set busy = job.state.state == 'running' or job.state.busy %}
 <div class="jobctl{% if compact %} jobctl-compact{% endif %}">
   <button type="button" class="btn{% if compact %} sm{% endif %}" data-job="regrade"
           title="Grade every answer again against the current answer key. Manual scores are kept."
           {% if busy %}disabled{% endif %}><span aria-hidden="true">↻</span> Regrade all</button>
+  {% if job.mode == 'course' %}
+  <button type="button" class="btn{% if compact %} sm{% endif %}" data-job="reread" aria-haspopup="dialog"
+          title="Bring this date up to date with the course folder: changed PDF, answer-key.md, student-list.md"
+          {% if busy %}disabled{% endif %}>Sync this date…</button>
+  {% else %}
   <button type="button" class="btn{% if compact %} sm{% endif %}" data-job="reread" aria-haspopup="dialog"
           title="Read every sheet in the PDF again with Claude (takes a few minutes)"
           {% if busy %}disabled{% endif %}>Re-read PDF…</button>
+  {% endif %}
   {% if job.pdf.changed %}<span class="pill pill-warn{% if compact %} sm{% endif %}" title="The PDF file was modified after the sheets were last read">{{ "PDF changed" if compact else "PDF changed since last read" }}</span>{% endif %}
+  {% if job.mode == 'course' and job.sess %}
+    {% if job.sess.key_changed %}<span class="pill pill-warn{% if compact %} sm{% endif %}" title="answer-key.md changed for this date; Sync applies it">key changed</span>{% endif %}
+    {% if job.sess.roster_changed %}<span class="pill pill-warn{% if compact %} sm{% endif %}" title="student-list.md changed; Sync re-matches the sheets">students changed</span>{% endif %}
+  {% endif %}
 </div>
 {%- endmacro %}
 
+{# the PDFs of one course date, compact #}
+{% macro pdflist(pdfs) -%}
+{% for f in pdfs %}<span class="pdfname"><code title="{{ f.path }}">{{ f.name }}</code> <span class="muted">{{ f.pages }} p.</span> <span class="how how-{{ f.how }}">{{ how_label(f) }}</span></span>{% endfor %}
+{%- endmacro %}
+
 {% macro pdfline(job) -%}
+{% if job.mode == 'course' %}
+{% set c = job.course %}{% set ss = job.sess %}
+<p class="pdfline sm">
+  <span>Source</span>
+  <a href="/course/{{ c.id }}"><code>{{ c.id }}/pdf/</code></a>
+  {% if ss and ss.pdfs %}{{ pdflist(ss.pdfs) }}{% elif ss %}<span class="t-bad">no PDF for {{ c.session }}</span>{% endif %}
+  {% if ss and ss.last_synced %}<span>last synced <span class="num">{{ ss.last_synced|iso }}</span></span>{% endif %}
+  {% if job.pdf.changed %}<span class="pill pill-warn">PDF changed since last read</span>{% endif %}
+  {% if job.error %}<span class="t-bad">{{ job.error }}</span>{% endif %}
+</p>
+{% else %}
 {% set p = job.pdf %}
 <p class="pdfline sm">
   <span>Source PDF</span>
@@ -25,11 +53,11 @@
   {% if p.last_read %}<span>last read <span class="num">{{ p.last_read }}</span></span>{% endif %}
   {% if p.changed %}<span class="pill pill-warn">PDF changed since last read</span>{% endif %}
 </p>
+{% endif %}
 {%- endmacro %}
 
-{# Progress banner, the re-read dialog and the data for app.js; include once per page. #}
-{% macro panel(exam, job) -%}
-{% set p = job.pdf %}
+{# The progress banner alone (polled by app.js). #}
+{% macro bar() -%}
 <div id="jobbar" class="jobbar" role="status" aria-live="polite" hidden>
   <span class="jobbar-ico" aria-hidden="true"></span>
   <div class="jobbar-body">
@@ -39,6 +67,49 @@
   <a class="btn sm jobbar-reload" href="" hidden>Reload to see the results</a>
   <button type="button" class="jobbar-close" aria-label="Dismiss" hidden>×</button>
 </div>
+{%- endmacro %}
+
+{% macro jobdata(job, extra={}) -%}
+<script id="job-data" type="application/json">{{ dict({"key": job.key, "mode": job.mode, "urls": job.urls, "state": job.state, "max_mb": job.max_mb}, **extra)|tojson }}</script>
+{%- endmacro %}
+
+{# Progress banner, the re-read / sync dialog and the data for app.js; include once per page. #}
+{% macro panel(exam, job) -%}
+{{ bar() }}
+{% if job.mode == 'course' %}
+{% set c = job.course %}{% set ss = job.sess %}
+<dialog id="reread-dialog" class="reread" aria-labelledby="reread-title">
+  <form id="reread-form">
+    <h2 id="reread-title">Sync {{ c.session }}</h2>
+    <dl class="pdfinfo">
+      <dt>Course folder</dt><dd><code>{{ c.id }}/</code></dd>
+      <dt>PDF{{ "s" if ss and ss.pdfs|length != 1 else "" }}</dt>
+      <dd>{% if ss and ss.pdfs %}{{ pdflist(ss.pdfs) }}{% else %}none for this date{% endif %}</dd>
+      <dt>Last synced</dt><dd class="num">{{ ss.last_synced|iso if ss and ss.last_synced else "—" }}</dd>
+    </dl>
+    {% if job.pdf.changed %}<p><span class="pill pill-warn">PDF changed since last read</span></p>{% endif %}
+    <label class="field"><span>Upload a PDF for {{ c.session }} (optional, up to {{ job.max_mb }} MB)</span>
+      <input type="file" name="pdf" accept=".pdf,application/pdf"></label>
+    <fieldset class="radios">
+      <legend class="sr">What to do with the uploaded PDF</legend>
+      <label><input type="radio" name="replace" value="1" checked> Replace this date's PDF</label>
+      <label><input type="radio" name="replace" value="0"> Add it as another PDF for this date</label>
+    </fieldset>
+    <div class="warnbox">
+      <p><b>Sync brings {{ c.session }} up to date with the course folder.</b></p>
+      <p>A changed PDF is read again with Claude (a few minutes). Changes to answer-key.md and student-list.md are applied.
+        Your corrections are kept unless the reading of that answer changed; those go back to “Needs check”.</p>
+    </div>
+    <p class="dialog-error t-bad" role="alert" hidden></p>
+    <div class="dialog-actions">
+      <button type="button" class="btn" data-close>Cancel</button>
+      <button type="submit" class="btn btn-primary">Start sync</button>
+    </div>
+  </form>
+</dialog>
+{{ jobdata(job, {"exam": exam.id, "course": c.id, "session": c.session}) }}
+{% else %}
+{% set p = job.pdf %}
 <dialog id="reread-dialog" class="reread" aria-labelledby="reread-title">
   <form id="reread-form">
     <h2 id="reread-title">Re-read the PDF</h2>
@@ -63,5 +134,6 @@
     </div>
   </form>
 </dialog>
-<script id="job-data" type="application/json">{{ {"exam": exam.id, "urls": job.urls, "state": job.state, "max_mb": job.max_mb}|tojson }}</script>
+{{ jobdata(job, {"exam": exam.id}) }}
+{% endif %}
 {%- endmacro %}

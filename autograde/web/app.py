@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import csv
 import difflib
+import importlib
 import io
 import json
+import logging
 import re
 import statistics
 from collections import Counter, defaultdict
@@ -37,9 +39,11 @@ from autograde.db import Answer, ChangeLog, Exam, Student, Submission
 from autograde.models import FLAGS, AnswerReading, ExamSpec, PageImage, QuestionSpec
 
 from .auth import install as install_auth
-from .jobs import JobBusy, JobRunner
+from .jobs import JobBusy, JobRunner, job_label
 
 HERE = Path(__file__).parent
+log = logging.getLogger(__name__)
+DEFAULT_INPUT_ROOT = "input-data"  # same as autograde.sources.DEFAULT_ROOT (relative to the cwd)
 EPS = 1e-9
 
 STATUS_ICON = {"correct": "✓", "partial": "◐", "wrong": "✗", "review": "?"}
@@ -603,13 +607,18 @@ def upload_dir(db_path: str | Path, exam_id: str) -> Path:
 
 
 async def save_pdf_upload(request: Request, dest_dir: Path) -> Path | None:
+    """Stream an optional multipart "pdf" file to dest_dir/<UTC timestamp>.pdf (see receive_pdf_upload)."""
+    return (await receive_pdf_upload(request, dest_dir))[0]
+
+
+async def receive_pdf_upload(request: Request, dest_dir: Path) -> tuple[Path | None, dict[str, str]]:
     """Stream an optional multipart "pdf" file to dest_dir/<UTC timestamp>.pdf.
 
-    Returns None when no file was sent. Rejects non-PDFs (400) and files over
-    MAX_UPLOAD (413), aborting the transfer once the limit is passed. The client's
-    filename is never used."""
+    Returns (path or None when no file was sent, the form's text fields). Rejects
+    non-PDFs (400) and files over MAX_UPLOAD (413), aborting the transfer once the
+    limit is passed. The client's filename is never used."""
     if not request.headers.get("content-type", "").startswith("multipart/form-data"):
-        return None
+        return None, {}
     slack = 1024 * 1024  # multipart headers and boundaries
     clen = request.headers.get("content-length", "")
     if clen.isdigit() and int(clen) > MAX_UPLOAD + slack:
@@ -628,13 +637,14 @@ async def save_pdf_upload(request: Request, dest_dir: Path) -> Path | None:
     except MultiPartException as e:
         raise HTTPException(400, f"Could not read the upload: {e.message}")
     tmp: Path | None = None
+    fields = {k: v for k, v in form.multi_items() if isinstance(v, str)}
     try:
         up = form.get("pdf")
         if not isinstance(up, UploadFile):
-            return None
+            return None, fields
         head = await up.read(len(PDF_MAGIC))
         if not head and not up.filename:
-            return None  # empty file field: nothing chosen
+            return None, fields  # empty file field: nothing chosen
         if head != PDF_MAGIC:
             raise HTTPException(400, "That file is not a PDF")
         dest_dir.mkdir(parents=True, exist_ok=True)
@@ -651,7 +661,7 @@ async def save_pdf_upload(request: Request, dest_dir: Path) -> Path | None:
                 f.write(chunk)
         tmp.replace(dest)
         tmp = None
-        return dest
+        return dest, fields
     finally:
         if tmp is not None:
             tmp.unlink(missing_ok=True)
@@ -665,6 +675,173 @@ def describe_job_error(e: BaseException) -> str:
         return str(e) or "exam not found"
     return f"{type(e).__name__}: {e}"
 
+
+# ------------------------------------------------------------------ courses (input-data/<course>/)
+
+def load_sources():
+    """autograde.sources, imported late: looked up in sys.modules so tests can swap it."""
+    return importlib.import_module("autograde.sources")
+
+
+def short_date(session: str | None) -> str:
+    """"2026-11-17" -> "11-17"; anything else unchanged."""
+    m = re.fullmatch(r"\d{4}-(\d{2}-\d{2})", session or "")
+    return m.group(1) if m else (session or "")
+
+
+def how_label(pdf: Any) -> str:
+    """How a PDF got its date, in plain words."""
+    how = getattr(pdf, "how", "none")
+    if how == "filename":
+        return "from file name"
+    if how == "assigned":
+        return "set by hand"
+    if how == "detected":
+        sc = getattr(pdf, "score", None)
+        return f"detected {round(sc * 100)}%" if isinstance(sc, (int, float)) else "detected"
+    return "no date"
+
+
+def plural(n: int, one: str, many: str | None = None) -> str:
+    return f"{n} {one if n == 1 else (many or one + 's')}"
+
+
+def course_summary(state: Any) -> dict[str, Any]:
+    """Counts and attention pills for a course card / the course page head."""
+    sessions = list(state.sessions)
+    graded = [x for x in sessions if x.graded]
+    waiting = [x for x in sessions if x.pdfs and not x.graded]
+    attn: list[tuple[str, str]] = []  # (pill kind, text)
+    if state.errors:
+        attn.append(("bad", plural(len(state.errors), "problem") + " with the files"))
+    if state.unassigned:
+        n = len(state.unassigned)
+        attn.append(("warn", f"{plural(n, 'PDF')} need{'s' if n == 1 else ''} a date"))
+    if waiting:
+        attn.append(("warn", f"{plural(len(waiting), 'date')} not graded yet"))
+    changed = [x for x in sessions if x.graded and x.pdf_changed]
+    if changed:
+        attn.append(("warn", "PDF changed: " + ", ".join(short_date(x.session) for x in changed)))
+    keyed = [x for x in sessions if x.key_changed]
+    if keyed:
+        attn.append(("warn", "answer key changed: " + ", ".join(short_date(x.session) for x in keyed)))
+    reread = [x for x in sessions if x.graded and getattr(x, "needs_reread", False)]
+    if reread:
+        attn.append(("warn", "needs re-read: " + ", ".join(short_date(x.session) for x in reread)))
+    if state.roster_changed or any(x.roster_changed for x in sessions):
+        attn.append(("warn", "student list changed"))
+    pending = bool(state.unassigned or waiting or changed or keyed or reread or state.roster_changed
+                   or any(x.roster_changed for x in sessions))
+    return {"sessions": len(sessions), "graded": len(graded), "with_pdf": sum(1 for x in sessions if x.pdfs),
+            "checks": sum(x.needs_check or 0 for x in graded), "sheets": sum(x.sheets or 0 for x in graded),
+            "roster": state.roster_size, "attention": attn, "pending": pending}
+
+
+_ACTION_WORDS = {
+    "graded": "graded", "grade": "graded", "ingest": "graded", "new": "graded", "run": "graded",
+    "reread": "re-read", "re_read": "re-read", "rerun": "re-read",
+    "adopt_key": "key recorded", "key_synced": "key already matched", "adopt_pdf": "PDF recorded",
+    "key": "key updated", "key_updated": "key updated", "key_merged": "key updated", "merge_key": "key updated",
+    "regrade": "regraded", "regraded": "regraded",
+    "rematch": "students re-matched", "rematched": "students re-matched", "roster": "students re-matched",
+    "roster_updated": "student list updated", "unchanged": "up to date", "noop": "up to date",
+    "skipped": "skipped", "no_pdf": "no PDF",
+}
+_STAT_WORDS = (("sheets", "sheet"), ("carried", "correction kept", "corrections kept"),
+               ("reopened", "sent back to check", "sent back to check"),
+               ("changed", "answer changed", "answers changed"), ("dropped", "dropped", "dropped"),
+               ("unmatched", "sheet matched no student", "sheets matched no student"),
+               ("key_questions_changed", "question changed in the key", "questions changed in the key"),
+               ("regrade_changed", "answer regraded", "answers regraded"))
+
+
+def _action_text(a: Any) -> str:
+    if isinstance(a, dict):
+        name = a.get("action") or a.get("kind") or a.get("type") or ""
+        detail = a.get("detail") or a.get("note") or ""
+        t = _action_text(name) if name else ""
+        return f"{t} ({detail})" if t and detail else (t or str(detail))
+    s = str(a).strip()
+    return _ACTION_WORDS.get(re.sub(r"[\s-]+", "_", s.lower()), s.replace("_", " "))
+
+
+def describe_sync(result: dict | None) -> list[str]:
+    """One short line per session that changed, e.g. "11-17: re-read, 2 corrections kept"."""
+    result = result if isinstance(result, dict) else {}
+    lines: list[str] = []
+    for name, (sess, score) in _detected_items(result.get("detected")):
+        lines.append(f"{name} → {short_date(sess)}" + (f" ({round(score * 100)}%)" if isinstance(score, (int, float)) else "")
+                     if sess else f"{name}: no date found")
+    for session, info in (result.get("sessions") or {}).items():
+        info = info if isinstance(info, dict) else {}
+        day = short_date(session)
+        if info.get("error"):
+            lines.append(f"{day}: failed ({info['error']})")
+            continue
+        acts = [x for x in (_action_text(a) for a in (info.get("actions") or [])) if x and x != "up to date"]
+        if not acts:
+            continue
+        stats = info.get("stats") if isinstance(info.get("stats"), dict) else {}
+        parts = list(dict.fromkeys(acts))
+        used = set()
+        if parts[0] in ("graded", "re-read") and isinstance(stats.get("sheets"), int) and stats["sheets"]:
+            parts[0] = f"{parts[0]} {plural(stats['sheets'], 'sheet')}"
+            used.add("sheets")
+        for k, one, *many in _STAT_WORDS:
+            v = stats.get(k)
+            if k not in used and isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                parts.append(plural(v, one, many[0] if many else None))
+        lines.append(f"{day}: " + ", ".join(parts))
+    lines += [str(e) for e in (result.get("errors") or [])]
+    return lines or ["Everything was already up to date."]
+
+
+def _detected_items(detected: Any) -> list[tuple[str, tuple[str | None, float | None]]]:
+    out = []
+    for name, v in (detected or {}).items() if isinstance(detected, dict) else []:
+        if isinstance(v, dict):
+            out.append((str(name), (v.get("session"), v.get("score"))))
+        elif isinstance(v, (list, tuple)) and len(v) == 2:
+            out.append((str(name), (v[0], v[1])))
+        else:
+            out.append((str(name), (v if isinstance(v, str) else None, None)))
+    return out
+
+
+def describe_detected(detected: Any) -> list[str]:
+    lines = describe_sync({"detected": detected, "sessions": {}})
+    return lines if detected else ["No PDFs needed a date."]
+
+
+def sync_action(v: str | None) -> str:
+    """A sync ChangeLog row's action ("run", "key_merged", ...) in plain words."""
+    return _action_text(v) if v else ""
+
+
+def iso_local(v: Any) -> str:
+    """ISO 8601 (UTC) -> local "YYYY-MM-DD HH:MM"; anything else as is."""
+    if not v:
+        return ""
+    try:
+        return _utc(datetime.fromisoformat(str(v).replace("Z", "+00:00"))).astimezone().strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return str(v)
+
+
+def log_value(v: str | None) -> str:
+    """A ChangeLog value in plain words: JSON lists and objects are spelled out."""
+    if not v:
+        return ""
+    try:
+        x = json.loads(v)
+    except (TypeError, ValueError):
+        return v
+    if isinstance(x, list):
+        return "; ".join(log_value(json.dumps(i)) if isinstance(i, (dict, list)) else str(i) for i in x)
+    if isinstance(x, dict):
+        return ", ".join(f"{str(k).replace('_', ' ')} {log_value(json.dumps(val)) if isinstance(val, (dict, list)) else val}"
+                         for k, val in x.items())
+    return str(x)
 
 
 def update_question(s: Session, exam: Exam, qid: str, *, answers: list[str] | None = None,
@@ -729,8 +906,11 @@ def _page_version(path: str) -> int:
 
 # ------------------------------------------------------------------ app
 
-def create_app(db_path: str | Path) -> FastAPI:
+def create_app(db_path: str | Path, input_root: str | Path | None = None) -> FastAPI:
+    """The dashboard app. `input_root` holds one folder per course (default "input-data",
+    relative to the working directory): <course>/answer-key.md, student-list.md, pdf/."""
     engine = dbm.get_engine(db_path)
+    root = Path(input_root if input_root is not None else DEFAULT_INPUT_ROOT)
     app = FastAPI(title="autograde review")
     install_auth(app, str(db_path))  # no-op unless a dashboard password is configured
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
@@ -738,13 +918,140 @@ def create_app(db_path: str | Path) -> FastAPI:
     env = templates.env
     env.filters["pts"] = fmt_pts
     env.filters["md"] = render_md
+    env.filters["logval"] = log_value
+    env.filters["syncaction"] = sync_action
+    env.filters["iso"] = iso_local
+    env.filters["ts"] = lambda v: datetime.fromtimestamp(v).astimezone().strftime("%Y-%m-%d %H:%M") \
+        if isinstance(v, (int, float)) else ""
+    env.filters["mb"] = lambda n: (f"{n / 1048576:.1f} MB" if n >= 1048576 else f"{max(1, round(n / 1024))} KB") \
+        if isinstance(n, (int, float)) else ""
     env.globals.update(STATUS_ICON=STATUS_ICON, STATUS_LABEL=STATUS_LABEL, FLAG_LABEL=FLAG_LABEL,
                        FLAGS=UI_FLAGS, choice_option=choice_option, matched_answer=matched_answer,
-                       typo_target=typo_target, typo_diff=typo_diff,
+                       typo_target=typo_target, typo_diff=typo_diff, how_label=how_label,
+                       short_date=short_date, plural=plural,
                        asset_v=int(max(f.stat().st_mtime for f in (HERE / "static").iterdir())))
 
     jobs = JobRunner()
     app.state.jobs = jobs
+    app.state.input_root = root
+
+    # ---------------------------------------------------------- courses: helpers
+
+    def sources_or_none():
+        try:
+            return load_sources()
+        except ModuleNotFoundError as e:
+            if e.name in ("autograde.sources", "autograde"):
+                return None
+            raise
+
+    def need_sources():
+        S = sources_or_none()
+        if S is None:
+            raise HTTPException(503, "Course support is not installed (autograde.sources is missing)")
+        return S
+
+    def course_dirs() -> list[str]:
+        """Every visible subdirectory of the input root, newest name first."""
+        try:
+            return sorted((p.name for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")),
+                          reverse=True)
+        except OSError:
+            return []
+
+    def valid_course_id(cid: str) -> bool:
+        return bool(cid) and not cid.startswith(".") and "/" not in cid and "\\" not in cid \
+            and (root / cid).is_dir()
+
+    def course_path(cid: str) -> Path:
+        if not valid_course_id(cid):
+            raise HTTPException(404, f"course {cid!r} not found in {root}")
+        return root / cid
+
+    def missing_files(p: Path) -> list[str]:
+        out = [n for n in ("answer-key.md", "student-list.md") if not (p / n).is_file()]
+        if not (p / "pdf").is_dir():
+            out.append("pdf/")
+        return out
+
+    def exam_course(exam_id: str) -> dict | None:
+        """{"id", "session", "exists"} when the exam belongs to a course, else None."""
+        S = sources_or_none()
+        if S is None:
+            return None
+        try:
+            got = S.course_of(db_path, exam_id, root=root)
+        except Exception:  # noqa: BLE001 - a broken lookup must not break exam pages
+            log.exception("course_of(%s) failed", exam_id)
+            return None
+        if not got:
+            return None
+        cid, session = got
+        return {"id": cid, "session": session, "exists": valid_course_id(cid)}
+
+    env.globals["exam_course"] = exam_course
+
+    def course_state(cid: str):
+        """CourseState, or HTTP 400 when the folder has no answer key."""
+        p = course_path(cid)
+        S = need_sources()
+        if not (p / "answer-key.md").is_file():
+            raise HTTPException(400, f"{cid} has no answer-key.md")
+        return S.course_state(db_path, root, cid)
+
+    def course_job_key(cid: str) -> str:
+        return f"course:{cid}"
+
+    def course_busy(cid: str) -> dict | None:
+        r = jobs.running()
+        return r if r and r.get("course") == cid else None
+
+    def load_course(cid: str) -> dict[str, Any]:
+        """Template context for the course page (and its in-place fragment)."""
+        p = course_path(cid)
+        missing = missing_files(p)
+        ctx: dict[str, Any] = {"course_id": cid, "course_dir": p, "missing": missing, "cs": None,
+                               "error": None, "summary": None, "session_names": []}
+        if "answer-key.md" not in missing:
+            try:
+                cs = course_state(cid)
+                ctx.update(cs=cs, summary=course_summary(cs), session_names=[x.session for x in cs.sessions])
+            except HTTPException as e:
+                ctx["error"] = e.detail
+            except Exception as e:  # noqa: BLE001 - show it on the page
+                log.exception("course_state(%s) failed", cid)
+                ctx["error"] = f"{type(e).__name__}: {e}"
+        key = course_job_key(cid)
+        base = f"/api/course/{cid}"
+        ctx["job"] = {"key": key, "mode": "course", "course": cid, "state": job_state(key), "max_mb": MAX_UPLOAD >> 20,
+                      "urls": {"job": f"{base}/job", "sync": f"{base}/sync", "upload": f"{base}/upload",
+                               "assign": f"{base}/assign", "detect": f"{base}/detect",
+                               "body": f"/course/{cid}/body"}}
+        return ctx
+
+    def start_course_job(cid: str, kind: str, work, sessions: list[str] | None = None) -> dict:
+        label = {"sync": f"a sync of {cid}" + (f" ({', '.join(sessions)})" if sessions else ""),
+                 "detect": f"finding the dates of PDFs in {cid}"}[kind]
+        info = {"kind": kind, "course": cid, "label": label, "sessions": sessions or []}
+        try:
+            return jobs.start(course_job_key(cid), work, info=info, describe_error=describe_job_error)
+        except JobBusy as e:
+            raise HTTPException(409, busy_detail(e.job))
+
+    def jsonable(x: Any) -> Any:
+        return json.loads(json.dumps(x, default=str))
+
+    def start_sync(cid: str, sessions: list[str] | None) -> dict:
+        S = need_sources()
+
+        def work(progress):
+            res = S.sync(db_path, root, cid, sessions=sessions, work_dir=Path(db_path).parent / "runs",
+                         progress=progress, detect=sessions is None)
+            res = jsonable(res) if isinstance(res, dict) else {}
+            res["summary"] = describe_sync(res)
+            return res
+
+        return start_course_job(cid, "sync", work, sessions)
 
     def session() -> Session:
         return Session(engine, expire_on_commit=False)
@@ -777,19 +1084,38 @@ def create_app(db_path: str | Path) -> FastAPI:
                 "kind": points_kind(a) if resolved or a.status != "review" else "review",
                 "text_overridden": a.text_overridden, "points_overridden": a.points_overridden}
 
-    def job_state(exam_id: str) -> dict:
-        """The exam's latest re-read job, or {"state": "idle"}; notes a job running for another exam."""
-        out = jobs.get(exam_id) or {"state": "idle"}
+    def job_state(key: str) -> dict:
+        """The latest job for `key` (exam id or "course:<id>"), or {"state": "idle"};
+        `busy` names a job running for something else."""
+        out = jobs.get(key) or {"state": "idle"}
         other = jobs.running()
-        if other and other["exam_id"] != exam_id:
-            out["busy_exam"] = other["exam_id"]
+        if other and other["key"] != key:
+            out["busy"] = job_label(other)
         return out
 
     def job_ctx(s: Session, exam: Exam, d: ExamData) -> dict:
-        """Template context for the regrade / re-read controls."""
+        """Template context for the regrade / re-read (or, for a course exam, sync) controls."""
         base = f"/api/exam/{exam.id}"
-        return {"pdf": pdf_status(s, exam, d.subs), "state": job_state(exam.id), "max_mb": MAX_UPLOAD >> 20,
-                "urls": {"job": f"{base}/job", "regrade": f"{base}/regrade", "reread": f"{base}/reread"}}
+        urls = {"job": f"{base}/job", "regrade": f"{base}/regrade", "reread": f"{base}/reread"}
+        cc = exam_course(exam.id)
+        if not (cc and cc["exists"]):
+            return {"mode": "exam", "key": exam.id, "pdf": pdf_status(s, exam, d.subs), "state": job_state(exam.id),
+                    "max_mb": MAX_UPLOAD >> 20, "urls": urls}
+        key = course_job_key(cc["id"])
+        sess, dates, error = None, [], None
+        try:
+            cs = course_state(cc["id"])
+            sess = next((x for x in cs.sessions if x.session == cc["session"]), None)
+            dates = [x for x in cs.sessions if x.exam_id and (x.graded or x.exam_id == exam.id)]
+        except HTTPException as e:
+            error = e.detail
+        except Exception as e:  # noqa: BLE001
+            log.exception("course_state(%s) failed", cc["id"])
+            error = f"{type(e).__name__}: {e}"
+        urls["job"] = f"/api/course/{cc['id']}/job"
+        return {"mode": "course", "key": key, "course": cc, "sess": sess, "dates": dates, "error": error,
+                "pdf": {"changed": bool(sess and sess.pdf_changed)}, "state": job_state(key),
+                "max_mb": MAX_UPLOAD >> 20, "urls": urls}
 
     async def body(request: Request) -> dict:
         try:
@@ -802,13 +1128,151 @@ def create_app(db_path: str | Path) -> FastAPI:
 
     @app.get("/", response_class=HTMLResponse)
     def index(request: Request):
+        """Class/semester picker: one card per folder in the input root; exams that belong
+        to no course are listed below."""
+        S = sources_or_none()
+        courses, in_course = [], set()
+        for cid in course_dirs():
+            p = root / cid
+            card: dict[str, Any] = {"id": cid, "missing": missing_files(p), "cs": None, "error": None,
+                                    "summary": None}
+            if "answer-key.md" not in card["missing"]:
+                if S is None:
+                    card["error"] = "course support is not installed (autograde.sources is missing)"
+                else:
+                    try:
+                        cs = S.course_state(db_path, root, cid)
+                        card.update(cs=cs, summary=course_summary(cs))
+                        in_course |= {x.exam_id for x in cs.sessions if x.exam_id}
+                    except Exception as e:  # noqa: BLE001 - show it on the card
+                        log.exception("course_state(%s) failed", cid)
+                        card["error"] = f"{type(e).__name__}: {e}"
+            courses.append(card)
         with session() as s:
             exams = list(s.exec(select(Exam).order_by(Exam.created_at.desc())))
             rows = []
             for e in exams:
+                if e.id in in_course or exam_course(e.id):
+                    continue
                 d = ExamData(s, e)
                 rows.append({"exam": e, "spec": d.spec, "st": exam_stats(d)})
-        return page(request, "index.html", rows=rows, exam=None, tab=None)
+        return page(request, "index.html", courses=courses, rows=rows, root=root, exam=None, tab=None)
+
+    # ---------------------------------------------------------- course hub
+
+    @app.get("/course/{course_id}", response_class=HTMLResponse)
+    def course_page(request: Request, course_id: str):
+        ctx = load_course(course_id)
+        return page(request, "course.html", exam=None, tab=None, **ctx)
+
+    @app.get("/course/{course_id}/body")
+    def course_body(course_id: str):
+        """The course page's main content, for in-place refreshes."""
+        ctx = load_course(course_id)
+        return {"html": env.get_template("_course_body.html").render(ctx), "state": ctx["job"]["state"]}
+
+    @app.get("/api/course/{course_id}/job")
+    def course_job(course_id: str):
+        course_path(course_id)
+        return job_state(course_job_key(course_id))
+
+    @app.post("/api/course/{course_id}/sync")
+    async def course_sync(course_id: str, request: Request):
+        """Bring the course up to date with its folder (background job): find the dates of
+        undated PDFs, grade new dates, re-read changed PDFs, apply answer-key.md and
+        student-list.md changes. JSON {"sessions": [...]} limits it to those dates."""
+        data = await body(request)
+        cs = course_state(course_id)
+        sessions = data.get("sessions")
+        if sessions is not None:
+            names = {x.session for x in cs.sessions}
+            if not isinstance(sessions, list) or not sessions or \
+                    not all(isinstance(x, str) and x in names for x in sessions):
+                raise HTTPException(400, "sessions must be a list of dates from the answer key")
+            sessions = list(dict.fromkeys(sessions))
+        return {"ok": True, "job": start_sync(course_id, sessions)}
+
+    @app.post("/api/course/{course_id}/detect")
+    async def course_detect(course_id: str, request: Request):
+        """Find the dates of PDFs (default: those without one) by reading two sheets each (background job)."""
+        data = await body(request)
+        cs = course_state(course_id)
+        S = need_sources()
+        names = data.get("pdfs")
+        if names is not None:
+            known = {p.name for x in cs.sessions for p in x.pdfs} | {p.name for p in cs.unassigned}
+            if not isinstance(names, list) or not all(isinstance(n, str) and n in known for n in names):
+                raise HTTPException(400, "pdfs must be a list of PDF names in the course's pdf/ folder")
+        elif not cs.unassigned:
+            raise HTTPException(400, "Every PDF already has a date")
+
+        def work(progress):
+            errors: list[str] = []
+            got = S.detect_sessions(db_path, root, course_id, names, progress=progress, errors=errors)
+            got = jsonable(got) if isinstance(got, dict) else {}
+            return {"detected": got, "errors": errors, "summary": describe_detected(got) + errors}
+
+        return {"ok": True, "job": start_course_job(course_id, "detect", work)}
+
+    @app.post("/api/course/{course_id}/assign")
+    async def course_assign(course_id: str, request: Request):
+        """Set (or clear, with "session": null) the date of a PDF in the course's pdf/ folder."""
+        data = await body(request)
+        cs = course_state(course_id)
+        name = data.get("pdf")
+        session_ = data.get("session") or None
+        known = {p.name for x in cs.sessions for p in x.pdfs} | {p.name for p in cs.unassigned}
+        if not isinstance(name, str) or name not in known:
+            raise HTTPException(404, f"No PDF named {name!r} in {course_id}/pdf")
+        if session_ is not None and (not isinstance(session_, str)
+                                     or session_ not in {x.session for x in cs.sessions}):
+            raise HTTPException(400, f"{session_!r} is not a date in the answer key")
+        busy = course_busy(course_id)
+        if busy:
+            raise HTTPException(409, busy_detail(busy))
+        need_sources().assign_pdf(db_path, root, course_id, name, session_)
+        return {"ok": True, "pdf": name, "session": session_}
+
+    async def course_upload_flow(request: Request, cid: str, *, fixed_session: str | None = None) -> dict:
+        """Save an uploaded PDF into <course>/pdf/ and optionally start a sync.
+
+        Fields: pdf (file), session (date or empty), replace ("1": replace that date's
+        PDFs), sync ("1": sync right after). With fixed_session (an exam page's "Sync this
+        date") the date is fixed, the file is optional, replace defaults to on and the
+        sync always runs."""
+        cs = course_state(cid)
+        S = need_sources()
+        running = jobs.running()
+        if running:  # refuse before receiving a large upload
+            raise HTTPException(409, busy_detail(running))
+        upload, fields = await receive_pdf_upload(request, Path(db_path).parent / "uploads" / ".incoming")
+        yes = ("1", "true", "on", "yes")
+        saved = None
+        try:
+            if fixed_session is None and upload is None:
+                raise HTTPException(400, "Choose a PDF file to upload")
+            sess = fixed_session if fixed_session is not None else (fields.get("session") or "").strip() or None
+            if sess is not None and sess not in {x.session for x in cs.sessions}:
+                raise HTTPException(400, f"{sess!r} is not a date in the answer key")
+            replace = fields.get("replace", "1" if fixed_session else "0").strip().lower() in yes
+            if replace and sess is None:
+                raise HTTPException(400, "Choose the date whose PDF this replaces")
+            do_sync = fixed_session is not None or fields.get("sync", "").strip().lower() in yes
+            if upload is not None:
+                try:
+                    saved = S.save_upload(root, cid, upload, session=sess, replace=replace, db_path=db_path)
+                except ValueError as e:
+                    raise HTTPException(400, str(e) or "That file is not a PDF")
+        finally:
+            if upload is not None:
+                upload.unlink(missing_ok=True)
+        job = start_sync(cid, [sess] if sess else None) if do_sync else None
+        return {"ok": True, "saved": Path(saved).name if saved else None, "session": sess,
+                "replace": replace, "job": job}
+
+    @app.post("/api/course/{course_id}/upload")
+    async def course_upload(course_id: str, request: Request):
+        return await course_upload_flow(request, course_id)
 
     @app.get("/exam/{exam_id}", response_class=HTMLResponse)
     def overview(request: Request, exam_id: str):
@@ -828,10 +1292,14 @@ def create_app(db_path: str | Path) -> FastAPI:
     def students(request: Request, exam_id: str, s: int | None = None, sid: str | None = None,
                  show: str = ""):
         """Two-pane workspace: roster sidebar plus the selected student's sheet, checked in place."""
+        note = ""
         with session() as ses:
             exam = get_exam(ses, exam_id)
             d = ExamData(ses, exam)
             rows, unmatched = workspace_rows(d)
+            if s is None and sid and sid not in d.name_of:  # e.g. switched from another date
+                note = f"{sid} is not on the roster for {exam.title}"
+                sid = None
             if s is None and not sid:
                 first = _pick(rows, unmatched, show)
                 if first is not None:
@@ -839,7 +1307,7 @@ def create_app(db_path: str | Path) -> FastAPI:
             sel = student_detail(d, sid=sid, sub_id=s) if (s is not None or sid) else None
             job = job_ctx(ses, exam, d)
         return page(request, "students.html", exam=exam, spec=d.spec, d=d, rows=rows, unmatched=unmatched,
-                    counts=row_counts(rows, unmatched), sel=sel, show=show, job=job, tab="students")
+                    counts=row_counts(rows, unmatched), sel=sel, show=show, job=job, tab="students", note=note)
 
     @app.get("/exam/{exam_id}/ws")
     def workspace_fragment(exam_id: str, s: int | None = None, sid: str | None = None, sidebar: int = 0):
@@ -1254,13 +1722,19 @@ def create_app(db_path: str | Path) -> FastAPI:
     # ---------------------------------------------------------- exam actions: regrade, re-read
 
     def busy_detail(job: dict) -> str:
-        return f"A re-read of exam {job['exam_id']} is still running; try again when it finishes"
+        label = job_label(job)
+        return f"{label[:1].upper()}{label[1:]} is still running; try again when it finishes"
 
     @app.post("/api/exam/{exam_id}/regrade")
     def act_regrade(exam_id: str):
         """Regrade every answer from the stored readings against the current key; manual scores stay."""
         if jobs.is_running(exam_id):
             raise HTTPException(409, "This exam is being re-read; regrade when it finishes")
+        running = jobs.running()
+        if running and running.get("course"):
+            cc = exam_course(exam_id)
+            if cc and cc["id"] == running["course"]:
+                raise HTTPException(409, "This course is being synced; regrade when it finishes")
         with session() as s:
             exam = get_exam(s, exam_id)
             n, changed = regrade_exam(s, exam)
@@ -1274,14 +1748,22 @@ def create_app(db_path: str | Path) -> FastAPI:
     def job_status(exam_id: str):
         with session() as s:
             get_exam(s, exam_id)
-        return job_state(exam_id)
+        cc = exam_course(exam_id)
+        return job_state(course_job_key(cc["id"]) if cc and cc["exists"] else exam_id)
 
     @app.post("/api/exam/{exam_id}/reread")
     async def act_reread(exam_id: str, request: Request):
         """Start a background re-read (OCR with Claude) of the exam's PDF, or of an uploaded
-        replacement (multipart field "pdf"). Poll GET /api/exam/{exam_id}/job for progress."""
+        replacement (multipart field "pdf"). Poll GET /api/exam/{exam_id}/job for progress.
+
+        For an exam of a course this is "Sync this date": an uploaded PDF goes into the
+        course's pdf/ folder (field "replace": "1" replaces the date's PDFs, "0" adds one)
+        and a course sync of that date runs; poll GET /api/course/{id}/job."""
         with session() as s:
             current_pdf = get_exam(s, exam_id).pdf_path or ""
+        cc = exam_course(exam_id)
+        if cc and cc["exists"]:
+            return await course_upload_flow(request, cc["id"], fixed_session=cc["session"])
         running = jobs.running()
         if running:  # refuse before receiving a large upload
             raise HTTPException(409, busy_detail(running))
@@ -1323,6 +1805,7 @@ def create_app(db_path: str | Path) -> FastAPI:
 
         try:
             job = jobs.start(exam_id, work, pdf=pdf_label, on_start=on_start, on_end=on_end,
+                             info={"kind": "reread", "exam_id": exam_id, "label": f"a re-read of exam {exam_id}"},
                              describe_error=describe_job_error)
         except JobBusy as e:
             if upload:
@@ -1333,7 +1816,8 @@ def create_app(db_path: str | Path) -> FastAPI:
     return app
 
 
-def serve(db_path: str | Path, host: str = "127.0.0.1", port: int = 8000) -> None:
+def serve(db_path: str | Path, host: str = "127.0.0.1", port: int = 8000,
+          input_root: str | Path = DEFAULT_INPUT_ROOT) -> None:
     """Run the dashboard. Refuses to run without a password when it could be
     reachable from outside: a non-loopback host, or AUTOGRADE_REQUIRE_PASSWORD=1
     (set by the systemd unit, since the Cloudflare tunnel exposes localhost)."""
@@ -1346,7 +1830,7 @@ def serve(db_path: str | Path, host: str = "127.0.0.1", port: int = 8000) -> Non
     if exposed and not load_password(db_path):
         raise SystemExit("refusing to serve without a password: set AUTOGRADE_PASSWORD or "
                          "write it to data/.dashboard-password")
-    uvicorn.run(create_app(db_path), host=host, port=port, log_level="info", proxy_headers=True,
+    uvicorn.run(create_app(db_path, input_root), host=host, port=port, log_level="info", proxy_headers=True,
                 forwarded_allow_ips="127.0.0.1")
 
 
@@ -1357,5 +1841,6 @@ if __name__ == "__main__":
     p.add_argument("db", help="path to the SQLite database")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--input", default=DEFAULT_INPUT_ROOT, help="folder with one subfolder per course")
     args = p.parse_args()
-    serve(args.db, args.host, args.port)
+    serve(args.db, args.host, args.port, args.input)

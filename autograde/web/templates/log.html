@@ -19,13 +19,20 @@
         <span class="muted sm">{{ d.sub_label(d.sub_by_id[sid]) }}</span>
       {% elif r.entity == "submission" and (r.entity_id|int) in d.sub_by_id %}
         <a href="/exam/{{ exam.id }}/sheet/{{ r.entity_id }}">Sheet {{ d.sub_by_id[r.entity_id|int].sheet_index + 1 }}</a>
+      {% elif r.entity == "exam" and r.field == "sync" %}{% set cc = exam_course(exam.id) %}{% if cc and cc.exists %}<a href="/course/{{ cc.id }}">Sync from files</a>{% else %}Sync from files{% endif %}
       {% elif r.entity == "exam" and r.field.startswith("q") %}<a href="/exam/{{ exam.id }}/key">Answer key</a>
       {% elif r.entity == "exam" %}<a href="/exam/{{ exam.id }}">Exam</a>
       {% else %}{{ r.entity }} {{ r.entity_id }}{% endif %}
     </td>
+    {% if r.entity == "exam" and r.field == "sync" %}
+    <td>sync</td>
+    <td class="old sync-val">{{ r.old|logval }}</td>
+    <td class="new sync-val">{{ r.new|syncaction }}</td>
+    {% else %}
     <td>{{ r.field }}</td>
     <td class="old">{{ r.old }}</td>
     <td class="new">{{ r.new }}</td>
+    {% endif %}
     <td class="muted sm">{{ r.note }}</td>
   </tr>
   {% endfor %}

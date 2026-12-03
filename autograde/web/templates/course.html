@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% import "_jobctl.html" as jc %}
+{% block title %}{{ course_id }} | Auto-grade{% endblock %}
+{% block page %}course{% endblock %}
+{% block before_main %}{{ jc.bar() }}{% endblock %}
+{% block content %}
+<div id="course-body">{% include "_course_body.html" %}</div>
+{% if cs %}
+<dialog id="upload-dialog" class="reread" aria-labelledby="upload-title">
+  <form id="upload-form">
+    <h2 id="upload-title">Upload a PDF</h2>
+    <p class="sm muted">It is saved into <code>{{ course_dir }}/pdf/</code>, like dropping the file there.</p>
+    <label class="field"><span>PDF file (up to {{ job.max_mb }} MB)</span>
+      <input type="file" name="pdf" accept=".pdf,application/pdf" required></label>
+    <label class="field"><span>Date</span>
+      <select name="session">
+        <option value="">Don't know: find it automatically</option>
+        {% for n in session_names %}<option value="{{ n }}">{{ n }}</option>{% endfor %}
+      </select></label>
+    <fieldset class="radios">
+      <legend class="sr">If the date already has a PDF</legend>
+      <label><input type="radio" name="replace" value="0" checked> Add as another PDF for that date</label>
+      <label><input type="radio" name="replace" value="1"> Replace that date's PDF</label>
+    </fieldset>
+    <label class="check"><input type="checkbox" name="sync" value="1" checked> Sync right after uploading (grades it; a few minutes)</label>
+    <p class="dialog-error t-bad" role="alert" hidden></p>
+    <div class="dialog-actions">
+      <button type="button" class="btn" data-close>Cancel</button>
+      <button type="submit" class="btn btn-primary">Upload</button>
+    </div>
+  </form>
+</dialog>
+{% endif %}
+{{ jc.jobdata(job, {"course": course_id}) }}
+{% endblock %}

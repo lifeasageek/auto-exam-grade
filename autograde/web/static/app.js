@@ -427,6 +427,8 @@
         case 'Tab': return onCard ? moveCard(e.shiftKey ? -1 : 1) : false;
         case 'Slash': search.focus(); search.select(); return true;
         case 'KeyM': return press('.ws-head [data-key=reviewed]', main);
+        case 'BracketLeft': return press('.dateswitch a[data-date-link][aria-label^="Previous"]');
+        case 'BracketRight': return press('.dateswitch a[data-date-link][aria-label^="Next"]');
         default: break;
       }
       if (!card) {
@@ -489,14 +491,18 @@
     markSelected(true);
     wire();
     focusCard(null);
-    return { key, refresh, select };
+    if (W.note) showFlash(W.note, 'bad');
+    return { key, refresh, select, current: () => current };
   }
   if (page === 'students' && document.getElementById('ws-data')) WS = initWorkspace();
 
-  // ---------------------------------------------------------------- regrade all / re-read PDF
+  // ---------------------------------------------------------------- regrade all / re-read PDF / course sync
+  // One job runs at a time on the server: an exam re-read, or a course job (sync, date detection).
+  // job-data: {key, mode: "exam" | "course", urls, state, max_mb, exam?, course?, session?}
   function initJobs() {
     const J = readJSON('job-data');
     if (!J) return;
+    const onCourse = page === 'course';
     const bar = $('#jobbar');
     const msg = $('.jobbar-msg', bar);
     const prog = $('.jobbar-progress', bar);
@@ -504,24 +510,55 @@
     const closeBtn = $('.jobbar-close', bar);
     const dialog = $('#reread-dialog');
     const form = $('#reread-form');
-    const errEl = $('.dialog-error', form);
+    const errEl = form ? $('.dialog-error', form) : null;
+    const upDialog = $('#upload-dialog');
+    const upForm = $('#upload-form');
+    const upErr = upForm ? $('.dialog-error', upForm) : null;
     const PHASE = { ingest: 'rendering pages', read: 'reading sheets with Claude', save: 'saving results' };
     const UNIT = { ingest: 'pages', read: 'sheets', save: 'sheets' };
-    const dismissKey = 'ag-job-dismissed:' + J.exam;
+    const dismissKey = 'ag-job-dismissed:' + J.key;
     let timer = null;
     let sawRunning = false;
     let last = null; // the job state shown last
 
     const num = (v) => (typeof v === 'number' ? v : 0);
     const plural = (k, one, many) => `${k} ${k === 1 ? one : (many || one + 's')}`;
-    const setDisabled = (on) => $$('[data-job]').forEach((b) => { b.disabled = on; });
+    const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);
+    const isBusy = () => Boolean(last && (last.state === 'running' || last.busy));
+    const setDisabled = (on) => $$('[data-job], select[data-assign], [data-assign-pdf]').forEach((b) => { b.disabled = on; });
 
-    function doneText(st) {
-      const s = st || {};
+    function doneText(job) {
+      if (job.kind === 'sync' || job.kind === 'detect') {
+        const lines = (job.stats && job.stats.summary) || [];
+        return `${job.kind === 'sync' ? 'Sync finished' : 'Dates checked'}: ${lines.join(' · ') || 'nothing to do.'}`;
+      }
+      const s = job.stats || {};
       let t = `Re-read ${plural(num(s.sheets), 'sheet')}: ${plural(num(s.carried), 'correction')} kept, `
         + `${num(s.reopened)} sent back to review, ${num(s.dropped)} dropped.`;
       if (num(s.unmatched)) t += ` ${plural(num(s.unmatched), 'sheet')} matched no student.`;
       return t;
+    }
+
+    function coursePhaseText(job) {
+      const p = String(job.phase || '');
+      if (!p || p === 'starting') return 'starting';
+      return p.replace(/^detect\s+(.+)$/, 'finding the date of $1')
+        .replace(/: ?ingest$/, ': rendering pages')
+        .replace(/: ?read$/, ': reading sheets with Claude')
+        .replace(/: ?save$/, ': saving results');
+    }
+
+    function runningText(job) {
+      if (job.kind === 'sync' || job.kind === 'detect') {
+        const count = job.total ? ` (${job.done}/${job.total})` : '';
+        const what = job.kind === 'sync'
+          ? `Syncing ${job.course}${job.sessions && job.sessions.length ? ` (${job.sessions.join(', ')})` : ''}`
+          : `Finding the dates of the PDFs in ${job.course}`;
+        return `${what}: ${coursePhaseText(job)}${count}. This can take a few minutes.`;
+      }
+      const unit = UNIT[job.phase] || 'items';
+      const count = job.total ? ` (${job.phase === 'read' ? 'read ' : ''}${job.done}/${job.total} ${unit})` : '';
+      return `Re-reading the PDF: ${PHASE[job.phase] || 'working'}${count}. This takes a few minutes.`;
     }
 
     function reloadUrl() {
@@ -534,7 +571,7 @@
     function show(job) {
       last = job;
       const running = job.state === 'running';
-      const other = !running && job.busy_exam;
+      const other = !running && job.busy;
       setDisabled(running || Boolean(other));
       reload.hidden = true;
       closeBtn.hidden = true;
@@ -542,9 +579,7 @@
       bar.className = 'jobbar';
       if (running) {
         sawRunning = true;
-        const unit = UNIT[job.phase] || 'items';
-        const count = job.total ? ` (${job.phase === 'read' ? 'read ' : ''}${job.done}/${job.total} ${unit})` : '';
-        msg.textContent = `Re-reading the PDF: ${PHASE[job.phase] || 'working'}${count}. This takes a few minutes.`;
+        msg.textContent = runningText(job);
         if (job.total) {
           prog.hidden = false;
           prog.firstElementChild.style.width = `${Math.min(100, (100 * job.done) / job.total)}%`;
@@ -554,7 +589,7 @@
         return;
       }
       if (other) {
-        msg.textContent = `Another exam (${job.busy_exam}) is being re-read. Regrade and re-read are available when it finishes.`;
+        msg.textContent = `${cap(job.busy)} is running. Regrade, re-read and sync are available when it finishes.`;
         bar.classList.add('jb-wait');
         bar.hidden = false;
         return;
@@ -564,11 +599,12 @@
       if ((job.state === 'done' || job.state === 'failed') && recent
           && localStorage.getItem(dismissKey) !== job.started) {
         if (job.state === 'done') {
-          msg.textContent = doneText(job.stats);
+          msg.textContent = doneText(job);
           bar.classList.add('jb-done');
-          if (sawRunning) { reload.href = reloadUrl(); reload.hidden = false; }
+          if (sawRunning && !onCourse) { reload.href = reloadUrl(); reload.hidden = false; }
         } else {
-          msg.textContent = `Re-read failed: ${job.error || 'unknown error'}`;
+          const what = { sync: 'Sync', detect: 'Finding the dates' }[job.kind] || 'Re-read';
+          msg.textContent = `${what} failed: ${job.error || 'unknown error'}`;
           bar.classList.add('jb-failed');
         }
         closeBtn.hidden = false;
@@ -576,6 +612,19 @@
         return;
       }
       bar.hidden = true;
+    }
+
+    async function refreshBody() {
+      const box = $('#course-body');
+      if (!box || !J.urls.body) return;
+      try {
+        const j = await request(J.urls.body, { headers: { Accept: 'application/json' } });
+        box.innerHTML = j.html;
+        if (j.state) last = j.state;
+        setDisabled(isBusy());
+      } catch (err) {
+        showFlash(err.message, 'bad');
+      }
     }
 
     async function poll() {
@@ -587,13 +636,22 @@
         timer = setTimeout(poll, 10000); // server restarting or offline: keep trying, slower
         return;
       }
-      const wasRunning = sawRunning;
+      const wasRunning = sawRunning && last && last.state === 'running';
       show(job);
-      if (job.state === 'running' || job.busy_exam) {
+      if (job.state === 'running' || job.busy) {
         timer = setTimeout(poll, 3000);
+      } else if (wasRunning && onCourse) {
+        refreshBody(); // the course table shows the new state in place
       } else if (wasRunning && job.state === 'done' && !WS) {
         location.href = reloadUrl(); // the overview has nothing to lose: refresh it once
       }
+    }
+
+    function started(job, text) {
+      show(job);
+      showFlash(text);
+      clearTimeout(timer);
+      timer = setTimeout(poll, 1500);
     }
 
     async function regrade(btn) {
@@ -615,57 +673,164 @@
       }
     }
 
-    form.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const submit = $('button[type=submit]', form);
-      const file = form.elements.pdf.files[0];
-      const fd = new FormData();
-      if (file) {
-        if (file.size > J.max_mb * 1024 * 1024) {
-          errEl.textContent = `That file is larger than ${J.max_mb} MB.`;
-          errEl.hidden = false;
-          return;
-        }
-        fd.append('pdf', file);
-      }
-      errEl.hidden = true;
-      const label = submit.textContent;
-      submit.textContent = file ? 'Uploading…' : 'Starting…';
-      submit.setAttribute('aria-busy', 'true');
+    async function courseAction(btn, url, body, text) {
+      btn.setAttribute('aria-busy', 'true');
       try {
-        const r = await request(J.urls.reread, { method: 'POST', body: fd });
-        dialog.close();
-        show(r.job);
-        showFlash('Re-read started');
-        clearTimeout(timer);
-        timer = setTimeout(poll, 3000);
+        const r = await post(url, body);
+        started(r.job, text);
       } catch (err) {
-        errEl.textContent = err.message;
-        errEl.hidden = false;
+        showFlash(err.message, 'bad');
       } finally {
-        submit.removeAttribute('aria-busy');
-        submit.textContent = label;
+        if (btn.isConnected) btn.removeAttribute('aria-busy');
       }
-    });
-    $('[data-close]', form).addEventListener('click', () => dialog.close());
+    }
+
+    async function assign(el, pdf, session) {
+      el.setAttribute('aria-busy', 'true');
+      try {
+        await post(J.urls.assign, { pdf, session: session || null });
+        showFlash(session ? `${pdf} is now ${session}. Press Sync to grade it.` : `${pdf} has no date now`);
+        await refreshBody();
+      } catch (err) {
+        showFlash(err.message, 'bad');
+        if (el.tagName === 'SELECT') el.value = el.querySelector('option[selected]') ? el.querySelector('option[selected]').value : '';
+      } finally {
+        if (el.isConnected) el.removeAttribute('aria-busy');
+      }
+    }
+
+    function tooBig(file, errBox) {
+      if (file && file.size > J.max_mb * 1024 * 1024) {
+        errBox.textContent = `That file is larger than ${J.max_mb} MB.`;
+        errBox.hidden = false;
+        return true;
+      }
+      return false;
+    }
+
+    if (form) {
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const submit = $('button[type=submit]', form);
+        const file = form.elements.pdf.files[0];
+        const fd = new FormData();
+        if (tooBig(file, errEl)) return;
+        if (file) fd.append('pdf', file);
+        if (form.elements.replace) fd.append('replace', form.elements.replace.value);
+        errEl.hidden = true;
+        const label = submit.textContent;
+        submit.textContent = file ? 'Uploading…' : 'Starting…';
+        submit.setAttribute('aria-busy', 'true');
+        try {
+          const r = await request(J.urls.reread, { method: 'POST', body: fd });
+          dialog.close();
+          started(r.job, J.mode === 'course' ? (r.saved ? `Saved ${r.saved}; sync started` : 'Sync started') : 'Re-read started');
+        } catch (err) {
+          errEl.textContent = err.message;
+          errEl.hidden = false;
+        } finally {
+          submit.removeAttribute('aria-busy');
+          submit.textContent = label;
+        }
+      });
+      $('[data-close]', form).addEventListener('click', () => dialog.close());
+    }
+
+    if (upForm) {
+      const syncReplace = () => {
+        const dated = Boolean(upForm.elements.session.value);
+        $$('input[name=replace]', upForm).forEach((r) => { r.disabled = !dated; });
+        if (!dated) upForm.elements.replace.value = '0';
+      };
+      upForm.elements.session.addEventListener('change', syncReplace);
+      upForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const submit = $('button[type=submit]', upForm);
+        const file = upForm.elements.pdf.files[0];
+        if (!file) { upErr.textContent = 'Choose a PDF file.'; upErr.hidden = false; return; }
+        if (tooBig(file, upErr)) return;
+        const fd = new FormData();
+        fd.append('pdf', file);
+        fd.append('session', upForm.elements.session.value);
+        fd.append('replace', upForm.elements.replace.value || '0');
+        fd.append('sync', upForm.elements.sync.checked ? '1' : '0');
+        upErr.hidden = true;
+        const label = submit.textContent;
+        submit.textContent = 'Uploading…';
+        submit.setAttribute('aria-busy', 'true');
+        try {
+          const r = await request(J.urls.upload, { method: 'POST', body: fd });
+          upDialog.close();
+          const where = r.session ? ` for ${r.session}` : '';
+          if (r.job) started(r.job, `Saved ${r.saved}${where}; sync started`);
+          else showFlash(`Saved ${r.saved}${where} into pdf/. Press Sync to grade it.`);
+          await refreshBody();
+        } catch (err) {
+          upErr.textContent = err.message;
+          upErr.hidden = false;
+        } finally {
+          submit.removeAttribute('aria-busy');
+          submit.textContent = label;
+        }
+      });
+      $('[data-close]', upForm).addEventListener('click', () => upDialog.close());
+      upForm._sync = syncReplace;
+    }
+
     closeBtn.addEventListener('click', () => {
       if (last && last.started) localStorage.setItem(dismissKey, last.started);
       bar.hidden = true;
     });
     document.addEventListener('click', (e) => {
+      const a = e.target.closest('button[data-assign-pdf]');
+      if (a && !a.disabled) { assign(a, a.dataset.assignPdf, a.dataset.assignSession); return; }
       const b = e.target.closest('button[data-job]');
       if (!b || b.disabled) return;
-      if (b.dataset.job === 'regrade') {
+      const kind = b.dataset.job;
+      if (kind === 'regrade') {
         regrade(b);
-      } else if (b.dataset.job === 'reread') {
+      } else if (kind === 'reread' && dialog) {
         errEl.hidden = true;
         form.reset();
         dialog.showModal();
+      } else if (kind === 'sync') {
+        const day = b.dataset.courseSync;
+        courseAction(b, J.urls.sync, day ? { sessions: [day] } : {}, day ? `Sync of ${day} started` : 'Sync started');
+      } else if (kind === 'detect') {
+        courseAction(b, J.urls.detect, {}, 'Finding the dates of the PDFs');
+      } else if (kind === 'upload' && upDialog) {
+        upErr.hidden = true;
+        upForm.reset();
+        upForm._sync();
+        upDialog.showModal();
       }
+    });
+    document.addEventListener('change', (e) => {
+      const sel = e.target.closest('select[data-assign]');
+      if (sel && !sel.disabled) assign(sel, sel.dataset.assign, sel.value);
     });
 
     show(J.state);
-    if (J.state.state === 'running' || J.state.busy_exam) timer = setTimeout(poll, 3000);
+    if (J.state.state === 'running' || J.state.busy) timer = setTimeout(poll, 3000);
   }
+
+  // ---------------------------------------------------------------- date switcher (course exams)
+  // Moves to the same student on another quiz date of the course.
+  function dateUrl(href) {
+    const u = new URL(href, location.href);
+    const cur = WS ? WS.current() : '';
+    if (cur && cur.startsWith('st:')) u.searchParams.set('sid', cur.slice(3));
+    const showP = new URLSearchParams(location.search).get('show');
+    if (showP) u.searchParams.set('show', showP);
+    return u.toString();
+  }
+  document.addEventListener('click', (e) => {
+    const a = e.target.closest('a[data-date-link]');
+    if (!a || e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+    e.preventDefault();
+    location.href = dateUrl(a.getAttribute('href'));
+  });
+  const dateSel = $('#date-select');
+  if (dateSel) dateSel.addEventListener('change', () => { location.href = dateUrl(dateSel.value); });
   initJobs();
 })();
