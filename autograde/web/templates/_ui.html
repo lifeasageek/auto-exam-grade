@@ -1,0 +1,32 @@
+{% macro badge(kind, small=false) -%}
+<span class="badge b-{{ kind }}{% if small %} sm{% endif %}"><span class="ico" aria-hidden="true">{{ STATUS_ICON[kind] }}</span>{{ STATUS_LABEL[kind] }}</span>
+{%- endmacro %}
+
+{% macro flags(list) -%}
+{% for f in list %}<span class="flag">{{ f }}</span>{% endfor %}
+{%- endmacro %}
+
+{% macro manual(a) -%}
+{% if a.text_overridden or a.points_overridden %}<span class="manual" title="{% if a.text_overridden %}Text corrected by hand. {% endif %}{% if a.points_overridden %}Score set by hand; key changes will not touch it.{% endif %}">✎ manual</span>{% endif %}
+{%- endmacro %}
+
+{% macro progress(done, total, label) -%}
+<div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="{{ total }}" aria-valuenow="{{ done }}" aria-label="{{ label }}">
+  <span style="width: {{ (100 * done / total) if total else 0 }}%"></span>
+</div>
+{%- endmacro %}
+
+{% macro sheet_status(status, checks=0) -%}
+{% if status == 'check' %}<span class="sstat st-open"><span class="ico" aria-hidden="true">?</span>Needs check</span>
+{% elif status == 'done' %}<span class="sstat st-done"><span class="ico" aria-hidden="true">✓</span>Done</span>
+{% else %}<span class="sstat st-missing"><span class="ico" aria-hidden="true">—</span>No sheet</span>{% endif %}
+{%- endmacro %}
+
+{# "Needs check" badge with the reasons in plain words #}
+{% macro needs_check(reasons, small=false) -%}
+<span class="needs{% if small %} sm{% endif %}"><span class="badge b-review{% if small %} sm{% endif %}"><span class="ico" aria-hidden="true">?</span>Needs check</span>{% if reasons %}<span class="why">{{ reasons|join("; ") }}</span>{% endif %}</span>
+{%- endmacro %}
+
+{% macro checked(a) -%}
+<span class="checked" title="A person has looked at this answer">✓ checked</span>
+{%- endmacro %}

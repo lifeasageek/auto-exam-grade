@@ -1,0 +1,25 @@
+{# expects: exam, spec, st #}
+<div class="checkline{% if not st.open and not st.match_issues %} all-clear{% endif %}">
+  {% if st.open %}
+  <p class="checkline-main"><span class="ico" aria-hidden="true">?</span>
+    <span><b class="num">{{ st.open }}</b> answer{{ "" if st.open == 1 else "s" }} need{{ "s" if st.open == 1 else "" }} checking across <b class="num">{{ st.open_sheets }}</b> student{{ "" if st.open_sheets == 1 else "s" }}</span></p>
+  <a class="btn btn-primary" href="/exam/{{ exam.id }}/review?unresolved=1">Start checking</a>
+  {% else %}
+  <p class="checkline-main"><span class="ico ok" aria-hidden="true">✓</span><span>No answers need checking</span></p>
+  {% endif %}
+  {% if st.match_issues %}
+  <a class="pill pill-bad" href="/exam/{{ exam.id }}/students?show=check"><span aria-hidden="true">!</span> {{ st.match_issues }} sheet{{ "" if st.match_issues == 1 else "s" }} with a student-match problem{% if st.unmatched %} ({{ st.unmatched }} unmatched){% endif %}</a>
+  {% endif %}
+</div>
+<dl class="facts">
+  <div><dt>Kind</dt><dd>{{ spec.kind|capitalize }}</dd></div>
+  <div><dt>Session</dt><dd>{{ spec.session or "—" }}</dd></div>
+  <div class="fact-progress"><dt>Sheets marked reviewed</dt>
+    <dd><span class="num">{{ st.reviewed }}</span> of {{ st.sheets }}
+      {{ ui.progress(st.reviewed, st.sheets, "Sheets marked reviewed") }}</dd></div>
+  <div><dt>Mean score</dt><dd><span class="num">{{ st.mean|pts if st.mean is not none else "—" }}</span> / {{ st.max_total|pts }}</dd></div>
+  <div><dt>Roster</dt><dd>
+    <a href="/exam/{{ exam.id }}/students">{{ st.roster }} students</a>
+    {% if st.missing %}<span class="muted">{{ st.missing }} without a sheet</span>{% endif %}
+  </dd></div>
+</dl>

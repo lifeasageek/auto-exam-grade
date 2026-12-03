@@ -1,0 +1,90 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+{% block title %}Students | {{ exam.title }}{% endblock %}
+{% block page %}students{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Students</h1>
+  <div class="filters" role="search">
+    <div class="chips" role="group" aria-label="Show">
+      <button type="button" class="chip" data-show="" aria-pressed="true">All <span class="num">{{ rows|length }}</span></button>
+      <button type="button" class="chip chip-check" data-show="check" aria-pressed="false"><span aria-hidden="true">?</span> Needs check <span class="num">{{ counts.get('check', 0) }}</span></button>
+      <button type="button" class="chip chip-done" data-show="done" aria-pressed="false"><span aria-hidden="true">✓</span> Done <span class="num">{{ counts.get('done', 0) }}</span></button>
+      <button type="button" class="chip" data-show="missing" aria-pressed="false"><span aria-hidden="true">—</span> Missing sheet <span class="num">{{ counts.get('missing', 0) }}</span></button>
+    </div>
+    <label class="field"><span>Find <kbd>/</kbd></span><input type="search" id="st-filter" placeholder="Name or ID" autocomplete="off"></label>
+    <span class="muted sm" id="st-count"></span>
+  </div>
+</div>
+
+<table class="grid sortable" id="roster">
+  <thead><tr>
+    <th data-sort="num" class="r"><button type="button">Checks</button></th>
+    <th data-sort="text"><button type="button">ID</button></th>
+    <th data-sort="text"><button type="button">Name</button></th>
+    <th>Sheet</th>
+    <th data-sort="num" class="r"><button type="button">Score</button></th>
+    <th data-sort="text"><button type="button">Status</button></th>
+    <th data-sort="text"><button type="button">Reviewed</button></th>
+  </tr></thead>
+  <tbody>
+  {% for r in rows %}
+  <tr data-status="{{ r.status }}" data-search="{{ r.st.student_id }} {{ r.st.name|lower }}" class="{% if r.status == 'check' %}row-check{% elif r.status == 'missing' %}row-missing{% endif %}">
+    <td class="r num" data-v="{{ r.checks if r.sub else -1 }}">{% if r.checks %}<span class="count-check" title="{{ r.open }} answer{{ '' if r.open == 1 else 's' }}{% if r.issues %}, {{ r.issues|join(', ') }}{% endif %}"><span aria-hidden="true">?</span> {{ r.checks }}</span>{% elif r.sub %}<span class="muted">0</span>{% endif %}</td>
+    <td class="num" data-v="{{ r.st.student_id }}">{{ r.st.student_id }}</td>
+    <td data-v="{{ r.st.name }}">{{ r.st.name }}</td>
+    <td>{% if r.subs %}{% for sub in r.subs %}<a href="/exam/{{ exam.id }}/sheet/{{ sub.id }}">Sheet {{ sub.sheet_index + 1 }}</a>{% if not loop.last %}, {% endif %}{% endfor %}
+        {% else %}<span class="muted">missing / no sheet</span>{% endif %}
+        {% if r.issues %}<div class="sm t-bad">! {{ r.issues|join("; ") }}
+          {% if r.subs|length == 1 %}<button type="button" class="btn btn-quiet sm" data-post="/api/submission/{{ r.sub.id }}/confirm-match" data-reload>Confirm match</button>{% endif %}</div>{% endif %}
+        {% if r.open %}<div class="sm t-warn">{{ r.open }} answer{{ "" if r.open == 1 else "s" }} to check</div>{% endif %}</td>
+    <td class="r num" data-v="{{ r.score if r.score is not none else -1 }}">{% if r.score is not none %}{{ r.score|pts }}<span class="muted"> / {{ d.max_total|pts }}</span>{% else %}<span class="muted">—</span>{% endif %}</td>
+    <td data-v="{{ {'check': 0, 'done': 1, 'missing': 2}[r.status] }}">{{ ui.sheet_status(r.status) }}</td>
+    <td data-v="{{ 'yes' if r.reviewed else 'no' }}">{% if r.reviewed %}<span class="t-ok">✓ yes</span>{% elif r.sub %}<span class="muted">○ no</span>{% endif %}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+
+<h2 id="unmatched"><span class="t-bad" aria-hidden="true">!</span> Sheets that matched no student <span class="count">{{ unmatched|length }}</span></h2>
+{% if not unmatched %}
+<p class="empty">Every sheet is matched to a roster student.</p>
+{% else %}
+<p class="hint">Compare the handwritten header with the roster and pick the student. Students who already have a sheet are listed last.</p>
+<div class="unmatched-list">
+{% for u in unmatched %}{% set sub = u.sub %}
+  <section class="unmatched">
+    <a href="/exam/{{ exam.id }}/sheet/{{ sub.id }}" class="header-crop" title="Open sheet {{ sub.sheet_index + 1 }}">
+      <img src="/img/sheet/{{ sub.id }}/0?y0=0&y1=0.14&w=900" alt="Header of sheet {{ sub.sheet_index + 1 }}" loading="lazy">
+    </a>
+    <div class="unmatched-info">
+      <h3><a href="/exam/{{ exam.id }}/sheet/{{ sub.id }}">Sheet {{ sub.sheet_index + 1 }}</a>
+        {{ ui.needs_check(["no matching student"], small=true) }}
+        <span class="muted sm">score {{ u.score|pts }}{% if u.open %}, {{ u.open }} answer{{ "" if u.open == 1 else "s" }} to check{% endif %}</span></h3>
+      <dl class="readlist">
+      {% for reader, sid, name in u.headers %}
+        <div><dt>{{ reader }}</dt><dd><span class="num">{{ sid or "—" }}</span> <span>{{ name or "—" }}</span></dd></div>
+      {% endfor %}
+      </dl>
+      <form class="assign" data-post="/api/submission/{{ sub.id }}/assign" data-reload>
+        <label class="field"><span>Assign to</span>
+        <select name="student_id" required>
+          <option value="">Choose a student…</option>
+          {% if u.cands %}<optgroup label="Suggested">
+            {% for cid, sc, nm in u.cands %}<option value="{{ cid }}">{{ nm }} ({{ cid }}), match {{ (sc * 100)|round|int }}%</option>{% endfor %}
+          </optgroup>{% endif %}
+          <optgroup label="No sheet yet">
+            {% for st in d.students if st.student_id not in taken %}<option value="{{ st.student_id }}">{{ st.name }} ({{ st.student_id }})</option>{% endfor %}
+          </optgroup>
+          <optgroup label="Already has a sheet">
+            {% for st in d.students if st.student_id in taken %}<option value="{{ st.student_id }}">{{ st.name }} ({{ st.student_id }})</option>{% endfor %}
+          </optgroup>
+        </select></label>
+        <button class="btn btn-primary" type="submit">Assign</button>
+      </form>
+    </div>
+  </section>
+{% endfor %}
+</div>
+{% endif %}
+{% endblock %}

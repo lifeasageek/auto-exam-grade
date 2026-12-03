@@ -1,0 +1,113 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+{% block title %}Sheet {{ sub.sheet_index + 1 }} | {{ exam.title }}{% endblock %}
+{% block page %}sheet{% endblock %}
+{% block mainclass %}sheet-main{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Sheet {{ sub.sheet_index + 1 }}
+    {% if sub.student_id %}<span class="who-name">{{ d.name_of.get(sub.student_id, "?") }}</span> <span class="num muted">{{ sub.student_id }}</span>
+    {% else %}<span class="t-bad">! unmatched</span>{% endif %}</h1>
+  {% set n_checks = open_n + match_issues|length %}
+  {% if n_checks %}<p class="checkcount"><span class="ico" aria-hidden="true">?</span> {{ n_checks }} item{{ "" if n_checks == 1 else "s" }} need{{ "s" if n_checks == 1 else "" }} checking</p>
+  {% else %}<p class="checkcount ok"><span class="ico" aria-hidden="true">✓</span> Nothing needs checking</p>{% endif %}
+  <nav class="pager">
+    {% if prev_sub %}<a class="btn btn-quiet" href="/exam/{{ exam.id }}/sheet/{{ prev_sub.id }}"><kbd>K</kbd> Previous sheet</a>{% endif %}
+    {% if next_sub %}<a class="btn btn-quiet" href="/exam/{{ exam.id }}/sheet/{{ next_sub.id }}">Next sheet <kbd>J</kbd></a>{% endif %}
+  </nav>
+</div>
+
+<div class="sheet">
+  <section class="pages">
+    {% for pg in pages %}{% set pi = loop.index0 %}
+    <figure class="page">
+      <div class="page-tools">
+        <span class="muted sm">Page {{ pi + 1 }}{% if pg.rotation %}, rotated {{ pg.rotation }}°{% endif %}{% if pg.rotation_confidence == 'low' %} <span class="t-warn">? orientation uncertain</span>{% endif %}</span>
+        <button type="button" class="btn btn-quiet sm" data-post="/api/submission/{{ sub.id }}/rotate" data-body='{"page":{{ pi }},"degrees":270}' data-reload title="Rotate 90° counter-clockwise">↺ 90°</button>
+        <button type="button" class="btn btn-quiet sm" data-post="/api/submission/{{ sub.id }}/rotate" data-body='{"page":{{ pi }},"degrees":180}' data-reload title="Rotate 180°">180°</button>
+        <button type="button" class="btn btn-quiet sm" data-post="/api/submission/{{ sub.id }}/rotate" data-body='{"page":{{ pi }},"degrees":90}' data-reload title="Rotate 90° clockwise">↻ 90°</button>
+      </div>
+      <div class="page-img">
+        <img src="/img/sheet/{{ sub.id }}/{{ pi }}?v={{ page_v[pi] }}" alt="Page {{ pi + 1 }}">
+        {% for a in answers if a.page == pi and a.y_top is not none and a.y_bottom is not none %}
+        {% set k = d.kind(a) %}
+        <a class="region r-{{ k }}" href="#ans-{{ a.id }}" data-aid="{{ a.id }}"
+           style="top:{{ a.y_top * 100 }}%;height:{{ (a.y_bottom - a.y_top) * 100 }}%"
+           title="Q{{ a.question }}: {{ STATUS_LABEL[k] }}{% if k == 'review' %}. {{ d.reasons(a)|join('; ') }}{% endif %}">
+          <span>{{ STATUS_ICON[k] }} Q{{ a.question }}{% if k == 'review' %} needs check{% endif %}</span></a>
+        {% endfor %}
+      </div>
+    </figure>
+    {% else %}
+    <p class="empty">This sheet has no page images.</p>
+    {% endfor %}
+  </section>
+
+  <aside class="sheet-side">
+    <div class="sheet-summary">
+      <div class="total"><span class="num big">{{ total|pts }}</span> <span class="muted">/ {{ d.max_total|pts }}</span></div>
+      {% if sub.reviewed %}
+        <button type="button" class="btn btn-done" data-post="/api/submission/{{ sub.id }}/reviewed" data-body='{"reviewed":false}' data-reload><span aria-hidden="true">✓</span> Reviewed (undo)</button>
+      {% else %}
+        <button type="button" class="btn btn-primary" data-post="/api/submission/{{ sub.id }}/reviewed" data-body='{"reviewed":true}' data-reload data-key="reviewed"><kbd>M</kbd> Mark sheet reviewed</button>
+      {% endif %}
+    </div>
+
+    <form class="assign" data-post="/api/submission/{{ sub.id }}/assign" data-reload>
+      <label class="field"><span>Student</span>
+        <select name="student_id">
+          <option value="">— unmatched —</option>
+          {% for st in d.students %}<option value="{{ st.student_id }}" {% if st.student_id == sub.student_id %}selected{% endif %}>{{ st.name }} ({{ st.student_id }}){% if st.student_id != sub.student_id and d.subs_of_student.get(st.student_id) %}, has a sheet{% endif %}</option>{% endfor %}
+        </select></label>
+      <button class="btn" type="submit">Reassign</button>
+    </form>
+    {% if match_issues %}
+    <div class="match-issue">{{ ui.needs_check(match_issues) }}
+      {% if sub.student_id %}<button type="button" class="btn sm" data-post="/api/submission/{{ sub.id }}/confirm-match" data-reload>Confirm this student</button>{% endif %}
+    </div>
+    {% endif %}
+    {% if match %}
+    <p class="sm muted">Matched by {{ match.method }}{% if match.score %}, score {{ (match.score * 100)|round|int }}%{% endif %}{% if match.flags %}: {{ match.flags|join(", ") }}{% endif %}.
+      {% for r in readings %}<br>{{ r.reader }} read “{{ r.name_text }}” {{ r.student_id_text }}{% endfor %}</p>
+    {% endif %}
+
+    <table class="grid answers">
+      <thead><tr><th>Q</th><th>Answer</th><th class="r">Points</th><th>Mark</th></tr></thead>
+      <tbody>
+      {% for a in answers %}{% set k = d.kind(a) %}{% set q = spec.questions|selectattr("id", "equalto", a.question)|first %}
+      <tr id="ans-{{ a.id }}" data-aid="{{ a.id }}" class="k-{{ k }}">
+        <td class="qid"><a href="/exam/{{ exam.id }}/review?aid={{ a.id }}&unresolved=0" title="Open in review">Q{{ a.question }}</a></td>
+        <td>
+          <form class="cell-form" data-post="/api/answer/{{ a.id }}/text" data-reload>
+            <input name="text" value="{{ a.final_text }}" aria-label="Text for Q{{ a.question }}" spellcheck="false" lang="ko">
+          </form>
+          <div class="sm">
+            {% if k == 'review' %}{{ ui.needs_check(d.reasons(a), small=true) }}{% else %}{{ ui.badge(k, small=true) }}{% endif %} {{ ui.manual(a) }}
+            {% if q %}<span class="muted">key:</span> <span class="keyans canon">{{ q.answers[0] if q.answers else "—" }}</span>{% if q.answers|length > 1 %}<span class="muted"> +{{ q.answers|length - 1 }}</span>{% endif %}{% endif %}
+          </div>
+          {% if a.flags and k != 'review' %}<div class="flags sm">{{ ui.flags(d.reasons(a)) }}</div>{% endif %}
+        </td>
+        <td class="r">
+          <form class="cell-form" data-post="/api/answer/{{ a.id }}/points" data-reload>
+            <input name="points" type="number" step="0.25" min="0" max="{{ a.max_points }}" value="{{ a.points|pts }}" class="pts" aria-label="Points for Q{{ a.question }}">
+          </form>
+          <span class="muted sm">/ {{ a.max_points|pts }}</span>
+        </td>
+        <td class="nowrap">
+          <button type="button" class="iconbtn ib-ok" title="Mark correct" aria-label="Mark Q{{ a.question }} correct" data-post="/api/answer/{{ a.id }}/mark" data-body='{"status":"correct"}' data-reload>✓</button>
+          <button type="button" class="iconbtn ib-bad" title="Mark wrong" aria-label="Mark Q{{ a.question }} wrong" data-post="/api/answer/{{ a.id }}/mark" data-body='{"status":"wrong"}' data-reload>✗</button>
+          {% if k == 'review' %}<button type="button" class="iconbtn" title="Accept the grade as shown" aria-label="Accept Q{{ a.question }} as shown" data-post="/api/answer/{{ a.id }}/accept" data-reload>A</button>{% endif %}
+          {% if a.text_overridden or a.points_overridden %}<button type="button" class="iconbtn" title="Reset to auto-grade" aria-label="Reset Q{{ a.question }} to auto-grade" data-post="/api/answer/{{ a.id }}/reset" data-reload>↺</button>{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    <p class="sm muted">Edit a text and press Enter to regrade it. Points set here override the auto-grade.</p>
+  </aside>
+</div>
+<script id="sheet-data" type="application/json">{{ {
+  "prev": ("/exam/" ~ exam.id ~ "/sheet/" ~ prev_sub.id) if prev_sub else None,
+  "next": ("/exam/" ~ exam.id ~ "/sheet/" ~ next_sub.id) if next_sub else None
+}|tojson }}</script>
+{% endblock %}

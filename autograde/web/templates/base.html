@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}Auto-grade{% endblock %}</title>
+<link rel="stylesheet" href="/static/app.css?v={{ asset_v }}">
+{% block head %}{% endblock %}
+</head>
+<body data-page="{% block page %}{% endblock %}">
+<header class="topbar">
+  <a class="brand" href="/"><span class="brand-mark" aria-hidden="true">✓</span>Auto-grade</a>
+  {% if exam %}
+  <a class="exam-name" href="/exam/{{ exam.id }}">{{ exam.title }}</a>
+  <nav class="tabs" aria-label="Exam sections">
+    {% set t = tab %}
+    <a href="/exam/{{ exam.id }}" {% if t == 'overview' %}aria-current="page"{% endif %}>Overview</a>
+    <a href="/exam/{{ exam.id }}/review" {% if t == 'review' %}aria-current="page"{% endif %}>Review</a>
+    <a href="/exam/{{ exam.id }}/students" {% if t == 'students' %}aria-current="page"{% endif %}>Students</a>
+    <a href="/exam/{{ exam.id }}/key" {% if t == 'key' %}aria-current="page"{% endif %}>Answer key</a>
+    <a href="/exam/{{ exam.id }}/log" {% if t == 'log' %}aria-current="page"{% endif %}>History</a>
+    <a href="/exam/{{ exam.id }}/export.csv" download>Download CSV</a>
+  </nav>
+  {% endif %}
+</header>
+<div id="flash" role="status" aria-live="polite" hidden></div>
+<main class="{% block mainclass %}wrap{% endblock %}">
+{% block content %}{% endblock %}
+</main>
+<script src="/static/app.js?v={{ asset_v }}"></script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

@@ -1,0 +1,948 @@
+"""Review dashboard: inspect and correct OCR readings, grades and roster matches.
+
+Server-rendered Jinja2 pages plus a small vanilla-JS layer (static/app.js) that
+POSTs JSON to /api/... for keyboard-driven actions. Works fully offline.
+
+Every manual change goes through `_set` / `_regrade`, which call
+`db.record_change` with the old and new value.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import re
+import statistics
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlencode
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from markupsafe import Markup, escape
+from PIL import Image, ImageDraw
+from sqlmodel import Session, select
+
+from autograde import db as dbm
+from autograde import grading, ingest
+from autograde.db import Answer, ChangeLog, Exam, Student, Submission
+from autograde.models import FLAGS, AnswerReading, ExamSpec, PageImage, QuestionSpec
+
+from .auth import install as install_auth
+
+HERE = Path(__file__).parent
+EPS = 1e-9
+
+STATUS_ICON = {"correct": "✓", "partial": "◐", "wrong": "✗", "review": "?"}
+STATUS_LABEL = {"correct": "Correct", "partial": "Partial", "wrong": "Wrong", "review": "Needs check"}
+
+# The one flag -> plain-words mapping. `describe_flag` adds specifics (which answer
+# was nearly matched, what the hedge said) to these base labels.
+FLAG_LABEL = {
+    "reader_disagree": "readers disagree",
+    "low_confidence": "low confidence",
+    "blank": "blank",
+    "near_miss": "near-miss",
+    "hedged": "hedged",
+    "crossed_out": "crossed out",
+    "multiple_answers": "several answers written",
+    "unparseable": "can't be read as an answer",
+    "missing": "not found on the sheet",
+    "other_language": "answered in another language: possible translation",
+    # student-match problems (sheet level)
+    "unmatched": "no matching student",
+    "low_score": "unclear match to student",
+    "id_name_conflict": "ID and name disagree",
+    "duplicate": "two sheets for one student",
+}
+MATCH_FLAGS = ("low_score", "id_name_conflict", "duplicate")
+
+
+# ------------------------------------------------------------------ helpers
+
+def fmt_pts(v: float | None) -> str:
+    if v is None:
+        return ""
+    return str(int(round(v))) if abs(v - round(v)) < 1e-6 else f"{v:.2f}".rstrip("0").rstrip(".")
+
+
+def points_kind(a: Answer) -> str:
+    if a.max_points > 0 and a.points >= a.max_points - EPS:
+        return "correct"
+    return "partial" if a.points > EPS else "wrong"
+
+
+def describe_flag(flag: str, q: QuestionSpec | None, a: Answer, readings: list[dict]) -> str:
+    base = FLAG_LABEL.get(flag, flag.replace("_", " "))
+    if flag == "near_miss":
+        auto = a.auto
+        if auto and auto.matched_answer:
+            return f"near-miss of ‘{auto.matched_answer}’"
+    elif flag == "hedged":
+        hs = [h for r in readings for h in (r.get("hedges") or [])]
+        if hs:
+            return "hedged: " + ", ".join(dict.fromkeys(hs))
+    elif flag == "crossed_out":
+        xs = [x for r in readings for x in (r.get("crossed_out") or [])]
+        if xs:
+            return "crossed out: " + ", ".join(dict.fromkeys(xs))
+    elif flag == "multiple_answers" and q is not None and q.type == "choice":
+        return "several choices circled"
+    elif flag == "unparseable" and q is not None:
+        return {"number": "can't be read as a number", "choice": "can't be read as a choice"}.get(q.type, base)
+    elif flag == "other_language":
+        lang = "Korean" if re.search(r"[\uac00-\ud7a3\u3131-\u318e]", a.final_text or "") else "another language"
+        return f"answered in {lang}: possible translation"
+    elif flag == "low_confidence":
+        low = [r.get("reader") for r in readings if r.get("confidence") == "low" and r.get("reader")]
+        if low:
+            return "low confidence (" + ", ".join(low) + ")"
+    return base
+
+
+def render_md(text: str | None) -> Markup:
+    """Very small markdown subset: paragraphs, line breaks, **bold**, *italic*, `code`."""
+    if not text:
+        return Markup("")
+    out = []
+    for para in re.split(r"\n\s*\n", str(escape(text))):
+        para = re.sub(r"`([^`]+)`", r"<code>\1</code>", para)
+        para = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", para)
+        para = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<em>\1</em>", para)
+        out.append("<p>" + para.replace("\n", "<br>") + "</p>")
+    return Markup("".join(out))
+
+
+def _norm(s: str) -> str:
+    return " ".join((s or "").strip().lower().split())
+
+
+def pages_of(sub: Submission) -> list[PageImage]:
+    return [PageImage.model_validate(p) for p in json.loads(sub.pages_json or "[]")]
+
+
+def answer_readings(a: Answer) -> list[dict]:
+    try:
+        rs = json.loads(a.readings_json or "[]")
+    except json.JSONDecodeError:
+        return []
+    return [r for r in rs if isinstance(r, dict)]
+
+
+def crop_bounds(a: Answer) -> tuple[float, float] | None:
+    """Vertical crop (fractions of page height) around an answer, with generous margin."""
+    if a.y_top is None or a.y_bottom is None:
+        return None
+    top, bot = sorted((max(0.0, min(1.0, a.y_top)), max(0.0, min(1.0, a.y_bottom))))
+    span = bot - top
+    pad = max(0.07, span * 0.8)
+    y0, y1 = max(0.0, top - pad), min(1.0, bot + pad)
+    if y1 - y0 < 0.22:  # never show a sliver; positions are approximate
+        grow = (0.22 - (y1 - y0)) / 2
+        y0, y1 = max(0.0, y0 - grow), min(1.0, y1 + grow)
+    return y0, y1
+
+
+def accepted_answers(s: Session, exam_id: str) -> dict[int, bool]:
+    """Latest "accepted" marker per answer id, from the ChangeLog."""
+    rows = s.exec(select(ChangeLog.entity_id, ChangeLog.new).where(
+        ChangeLog.exam_id == exam_id, ChangeLog.entity == "answer", ChangeLog.field == "accepted")
+        .order_by(ChangeLog.id)).all()
+    out: dict[int, bool] = {}
+    for eid, new in rows:
+        try:
+            out[int(eid)] = new == "true"
+        except ValueError:
+            pass
+    return out
+
+
+def is_resolved(a: Answer, accepted: dict[int, bool]) -> bool:
+    return bool(a.points_overridden or a.text_overridden or accepted.get(a.id))
+
+
+class ExamData:
+    """Everything about one exam, loaded once per request."""
+
+    def __init__(self, s: Session, exam: Exam):
+        self.exam = exam
+        self.spec: ExamSpec = exam.spec
+        self.questions = self.spec.questions
+        self.qmap = {q.id: q for q in self.questions}
+        self.qorder = {q.id: i for i, q in enumerate(self.questions)}
+        self.students = list(s.exec(select(Student).where(Student.exam_id == exam.id)
+                                    .order_by(Student.student_id)))
+        self.name_of = {st.student_id: st.name for st in self.students}
+        self.subs = dbm.submissions_for(s, exam.id)
+        self.sub_by_id = {sub.id: sub for sub in self.subs}
+        ids = [sub.id for sub in self.subs]
+        answers = list(s.exec(select(Answer).where(Answer.submission_id.in_(ids)))) if ids else []
+        self.answers_by_sub: dict[int, list[Answer]] = defaultdict(list)
+        for a in answers:
+            self.answers_by_sub[a.submission_id].append(a)
+        for lst in self.answers_by_sub.values():
+            lst.sort(key=lambda a: (self.qorder.get(a.question, 999), a.question))
+        self.answers = answers
+        self.subs_of_student: dict[str, list[Submission]] = defaultdict(list)
+        for sub in self.subs:
+            if sub.student_id:
+                self.subs_of_student[sub.student_id].append(sub)
+        self.max_total = sum(q.points for q in self.questions)
+        self.accepted = accepted_answers(s, exam.id)
+
+    # An answer is open ("needs check") when the auto-grade said review and no human
+    # has acted on it yet. Acting = an override (text or points) or an "accepted" log
+    # row. Answer.status itself stays the grade outcome.
+    def resolved(self, a: Answer) -> bool:
+        return is_resolved(a, self.accepted)
+
+    def is_open(self, a: Answer) -> bool:
+        return a.status == "review" and not self.resolved(a)
+
+    def kind(self, a: Answer) -> str:
+        return "review" if self.is_open(a) else points_kind(a)
+
+    def reasons(self, a: Answer) -> list[str]:
+        rs = answer_readings(a)
+        return [describe_flag(f, self.qmap.get(a.question), a, rs) for f in a.flags]
+
+    def match_issues(self, sub: Submission) -> list[str]:
+        """Student-match problems on a sheet that still need a human look."""
+        if not sub.student_id:
+            return [FLAG_LABEL["unmatched"]]
+        out = []
+        if len(self.subs_of_student.get(sub.student_id, [])) > 1:
+            out.append(FLAG_LABEL["duplicate"])
+        m = sub.match
+        if m and m.method != "manual":
+            out += [FLAG_LABEL[f] for f in MATCH_FLAGS if f in m.flags and FLAG_LABEL[f] not in out]
+        return out
+
+    def total(self, sub: Submission) -> float:
+        return sum(a.points for a in self.answers_by_sub.get(sub.id, []))
+
+    def open_count(self, sub: Submission) -> int:
+        return sum(1 for a in self.answers_by_sub.get(sub.id, []) if self.is_open(a))
+
+    def checks(self, sub: Submission) -> int:
+        """Open answers plus student-match problems on one sheet."""
+        return self.open_count(sub) + len(self.match_issues(sub))
+
+    def sub_label(self, sub: Submission) -> str:
+        if sub.student_id:
+            return f"{self.name_of.get(sub.student_id, '?')} ({sub.student_id})"
+        return f"Unmatched sheet {sub.sheet_index + 1}"
+
+    def primary_sub(self, student_id: str) -> Submission | None:
+        subs = self.subs_of_student.get(student_id) or []
+        return subs[0] if subs else None
+
+
+def histogram_svg(values: list[float], max_total: float, width: int = 260, height: int = 70) -> Markup:
+    if max_total <= 0:
+        return Markup("")
+    if max_total <= 25 and all(abs(v - round(v)) < 1e-6 for v in values):
+        edges = [float(i) for i in range(int(round(max_total)) + 1)]
+        labels = [fmt_pts(e) for e in edges]
+        counts = Counter(int(round(v)) for v in values)
+        bins = [counts.get(i, 0) for i in range(len(edges))]
+    else:
+        n = 10
+        step = max_total / n
+        bins = [0] * n
+        for v in values:
+            bins[min(n - 1, max(0, int(v / step)))] += 1
+        labels = [f"{fmt_pts(i * step)}–{fmt_pts((i + 1) * step)}" for i in range(n)]
+    top = max(bins) or 1
+    nb = len(bins)
+    gap = 2
+    plot_h = height - 16
+    bw = (width - gap * (nb - 1)) / nb
+    parts = [f'<svg class="hist" viewBox="0 0 {width} {height}" width="{width}" height="{height}" '
+             f'role="img" aria-label="Score distribution">']
+    for i, c in enumerate(bins):
+        h = (c / top) * (plot_h - 2) if c else 0
+        x = i * (bw + gap)
+        parts.append(f'<rect x="{x:.1f}" y="{plot_h - h:.1f}" width="{bw:.1f}" height="{max(h, 1):.1f}" '
+                     f'class="{"bar" if c else "bar0"}"><title>{escape(labels[i])} pts: {c}</title></rect>')
+    parts.append(f'<line x1="0" x2="{width}" y1="{plot_h + .5}" y2="{plot_h + .5}" class="axis"/>')
+    parts.append(f'<text x="0" y="{height - 2}" class="tick">0</text>')
+    parts.append(f'<text x="{width}" y="{height - 2}" class="tick" text-anchor="end">{fmt_pts(max_total)}</text>')
+    parts.append("</svg>")
+    return Markup("".join(parts))
+
+
+def exam_stats(d: ExamData) -> dict[str, Any]:
+    totals = [d.total(sub) for sub in d.subs]
+    qstats = []
+    for q in d.questions:
+        ans = [a for a in d.answers if a.question == q.id]
+        n = len(ans)
+        kinds = Counter(d.kind(a) for a in ans)
+        acc = (sum(a.points / a.max_points for a in ans if a.max_points > 0) / n) if n else None
+        wrong = Counter(_norm(a.final_text) for a in ans
+                        if d.kind(a) in ("wrong", "review") and _norm(a.final_text))
+        qstats.append({
+            "q": q, "n": n, "acc": acc, "kinds": kinds, "top_wrong": wrong.most_common(3),
+            "open": kinds.get("review", 0),
+            "suspect": n >= 3 and acc is not None and acc < 0.4,
+        })
+    open_subs = [sub for sub in d.subs if d.open_count(sub)]
+    match_subs = [sub for sub in d.subs if d.match_issues(sub)]
+    return {
+        "sheets": len(d.subs),
+        "reviewed": sum(1 for sub in d.subs if sub.reviewed),
+        "open": sum(1 for a in d.answers if d.is_open(a)),
+        "open_sheets": len(open_subs),
+        "match_issues": len(match_subs),
+        "unmatched": sum(1 for sub in d.subs if not sub.student_id),
+        "missing": sum(1 for st in d.students if st.student_id not in d.subs_of_student),
+        "roster": len(d.students),
+        "mean": statistics.fmean(totals) if totals else None,
+        "median": statistics.median(totals) if totals else None,
+        "max_total": d.max_total,
+        "hist": histogram_svg(totals, d.max_total),
+        "qstats": qstats,
+    }
+
+
+# ------------------------------------------------------------------ mutations (all logged)
+
+def _set(s: Session, exam_id: str, entity: str, obj: Any, field: str, new: Any, note: str = "") -> bool:
+    old = getattr(obj, field)
+    if old == new:
+        return False
+    dbm.record_change(s, exam_id=exam_id, entity=entity, entity_id=obj.id, field=field,
+                      old=old, new=new, note=note)
+    setattr(obj, field, new)
+    s.add(obj)
+    return True
+
+
+def _grade(a: Answer, q: QuestionSpec, nmd: int):
+    """Regrade from the readers' readings, or from the corrected text if a human edited it."""
+    if not a.text_overridden:
+        rs = []
+        for r in answer_readings(a):
+            try:
+                rs.append(AnswerReading.model_validate({**r, "question": r.get("question") or q.id}))
+            except Exception:
+                rs = []
+                break
+        if rs:
+            return grading.grade_question(q, rs, nmd)
+    return grading.grade_text(q, a.final_text, nmd)
+
+
+_GRADE_FIELDS = ("final_text", "points", "status", "flags_json", "max_points")
+
+
+def _regrade(s: Session, exam_id: str, a: Answer, q: QuestionSpec, nmd: int, note: str) -> bool:
+    """Regrade one answer via db.apply_grade (which keeps human overrides); log what changed."""
+    before = {f: getattr(a, f) for f in _GRADE_FIELDS}
+    dbm.apply_grade(a, _grade(a, q, nmd))
+    changed = False
+    for f in _GRADE_FIELDS:
+        if getattr(a, f) != before[f]:
+            dbm.record_change(s, exam_id=exam_id, entity="answer", entity_id=a.id, field=f,
+                              old=before[f], new=getattr(a, f), note=note)
+            changed = True
+    s.add(a)
+    return changed
+
+
+def regrade_question(s: Session, exam: Exam, spec: ExamSpec, qid: str, note: str) -> tuple[int, int]:
+    q = next(q for q in spec.questions if q.id == qid)
+    sub_ids = [sub.id for sub in dbm.submissions_for(s, exam.id)]
+    if not sub_ids:
+        return 0, 0
+    answers = s.exec(select(Answer).where(Answer.submission_id.in_(sub_ids), Answer.question == qid)).all()
+    changed = sum(_regrade(s, exam.id, a, q, spec.near_miss_distance, note) for a in answers)
+    return len(answers), changed
+
+
+def update_question(s: Session, exam: Exam, qid: str, *, answers: list[str] | None = None,
+                    points: float | None = None, note: str = "") -> tuple[int, int, bool]:
+    """Change a question's key and/or points, then regrade every answer to it."""
+    spec = exam.spec
+    q = next((q for q in spec.questions if q.id == qid), None)
+    if q is None:
+        raise HTTPException(404, f"question {qid} not found")
+    modified = False
+    if answers is not None and answers != q.answers:
+        dbm.record_change(s, exam_id=exam.id, entity="exam", entity_id=exam.id,
+                          field=f"q{qid}.answers", old=q.answers, new=answers, note=note)
+        q.answers = answers
+        modified = True
+    if points is not None and abs(points - q.points) > EPS:
+        dbm.record_change(s, exam_id=exam.id, entity="exam", entity_id=exam.id,
+                          field=f"q{qid}.points", old=q.points, new=points, note=note)
+        q.points = points
+        modified = True
+    if not modified:
+        return 0, 0, False
+    exam.spec_json = spec.model_dump_json()
+    s.add(exam)
+    n, changed = regrade_question(s, exam, spec, qid, note=f"regrade after key change for Q{qid}")
+    return n, changed, True
+
+
+# ------------------------------------------------------------------ images
+
+def _placeholder(msg: str, w: int = 900, h: int = 300) -> bytes:
+    img = Image.new("RGB", (w, h), (238, 240, 243))
+    ImageDraw.Draw(img).text((20, h // 2 - 10), msg, fill=(90, 96, 110))
+    return _png(img)
+
+
+def _png(img: Image.Image, max_w: int | None = None) -> bytes:
+    if max_w and img.width > max_w:
+        img = img.resize((max_w, round(img.height * max_w / img.width)), Image.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, "PNG", compress_level=3)
+    return buf.getvalue()
+
+
+def _img_response(path: str, y0: float | None, y1: float | None, max_w: int | None) -> Response:
+    p = Path(path)
+    if not p.is_file():
+        return Response(_placeholder(f"Page image not found: {p.name}"), status_code=404, media_type="image/png")
+    with Image.open(p) as im:
+        im = im.convert("RGB") if im.mode not in ("RGB", "L") else im.copy()
+    if y0 is not None and y1 is not None and 0 <= y0 < y1 <= 1:
+        im = im.crop((0, int(y0 * im.height), im.width, max(int(y0 * im.height) + 1, int(y1 * im.height))))
+    return Response(_png(im, max_w), media_type="image/png", headers={"Cache-Control": "no-cache"})
+
+
+def _page_version(path: str) -> int:
+    try:
+        return int(Path(path).stat().st_mtime_ns // 1_000_000)
+    except OSError:
+        return 0
+
+
+# ------------------------------------------------------------------ app
+
+def create_app(db_path: str | Path) -> FastAPI:
+    engine = dbm.get_engine(db_path)
+    app = FastAPI(title="autograde review")
+    install_auth(app, str(db_path))  # no-op unless a dashboard password is configured
+    app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
+    templates = Jinja2Templates(directory=HERE / "templates")
+    env = templates.env
+    env.filters["pts"] = fmt_pts
+    env.filters["md"] = render_md
+    env.globals.update(STATUS_ICON=STATUS_ICON, STATUS_LABEL=STATUS_LABEL, FLAG_LABEL=FLAG_LABEL,
+                       FLAGS=FLAGS,
+                       asset_v=int(max(f.stat().st_mtime for f in (HERE / "static").iterdir())))
+
+    def session() -> Session:
+        return Session(engine, expire_on_commit=False)
+
+    def page(request: Request, name: str, **ctx) -> HTMLResponse:
+        return templates.TemplateResponse(request, name, ctx)
+
+    def get_exam(s: Session, exam_id: str) -> Exam:
+        exam = s.get(Exam, exam_id)
+        if exam is None:
+            raise HTTPException(404, f"exam {exam_id!r} not found")
+        return exam
+
+    def load_answer(s: Session, aid: int) -> tuple[Answer, Submission, Exam, ExamSpec, QuestionSpec]:
+        a = s.get(Answer, aid)
+        if a is None:
+            raise HTTPException(404, "answer not found")
+        sub = s.get(Submission, a.submission_id)
+        exam = get_exam(s, sub.exam_id)
+        spec = exam.spec
+        q = next((q for q in spec.questions if q.id == a.question), None)
+        if q is None:
+            raise HTTPException(409, f"question {a.question} is not in the answer key")
+        return a, sub, exam, spec, q
+
+    def answer_json(s: Session, exam_id: str, a: Answer) -> dict:
+        resolved = is_resolved(a, accepted_answers(s, exam_id))
+        return {"id": a.id, "final_text": a.final_text, "points": a.points, "max_points": a.max_points,
+                "status": a.status, "flags": a.flags, "resolved": resolved,
+                "kind": points_kind(a) if resolved or a.status != "review" else "review",
+                "text_overridden": a.text_overridden, "points_overridden": a.points_overridden}
+
+    async def body(request: Request) -> dict:
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        return data if isinstance(data, dict) else {}
+
+    # ---------------------------------------------------------- pages
+
+    @app.get("/", response_class=HTMLResponse)
+    def index(request: Request):
+        with session() as s:
+            exams = list(s.exec(select(Exam).order_by(Exam.created_at.desc())))
+            rows = []
+            for e in exams:
+                d = ExamData(s, e)
+                rows.append({"exam": e, "spec": d.spec, "st": exam_stats(d)})
+        return page(request, "index.html", rows=rows, exam=None, tab=None)
+
+    @app.get("/exam/{exam_id}", response_class=HTMLResponse)
+    def overview(request: Request, exam_id: str):
+        with session() as s:
+            exam = get_exam(s, exam_id)
+            d = ExamData(s, exam)
+            st = exam_stats(d)
+        return page(request, "exam.html", exam=exam, spec=d.spec, st=st, tab="overview")
+
+    @app.get("/exam/{exam_id}/students", response_class=HTMLResponse)
+    def students(request: Request, exam_id: str):
+        with session() as s:
+            exam = get_exam(s, exam_id)
+            d = ExamData(s, exam)
+            rows = []
+            for st in d.students:
+                subs = d.subs_of_student.get(st.student_id, [])
+                sub = subs[0] if subs else None
+                open_n = sum(d.open_count(x) for x in subs)
+                issues = list(dict.fromkeys(i for x in subs for i in d.match_issues(x)))
+                checks = open_n + len(issues)
+                status = "missing" if not sub else ("check" if checks else "done")
+                rows.append({"st": st, "subs": subs, "sub": sub, "score": d.total(sub) if sub else None,
+                             "open": open_n, "issues": issues, "checks": checks, "status": status,
+                             "reviewed": bool(subs) and all(x.reviewed for x in subs)})
+            # rows needing a check first, then done, then missing; by ID within each
+            rank = {"check": 0, "done": 1, "missing": 2}
+            rows.sort(key=lambda r: (rank[r["status"]], r["st"].student_id))
+            counts = Counter(r["status"] for r in rows)
+            unmatched = []
+            taken = set(d.subs_of_student)
+            for sub in d.subs:
+                if sub.student_id:
+                    continue
+                m = sub.match
+                cands = [(cid, sc, d.name_of.get(cid, "?")) for cid, sc in (m.candidates if m else [])]
+                headers = [(r.reader, r.student_id_text, r.name_text) for r in sub.readings]
+                unmatched.append({"sub": sub, "cands": cands, "headers": headers,
+                                  "score": d.total(sub), "open": d.open_count(sub)})
+        return page(request, "students.html", exam=exam, d=d, rows=rows, unmatched=unmatched,
+                    taken=taken, counts=counts, tab="students")
+
+    @app.get("/exam/{exam_id}/review", response_class=HTMLResponse)
+    def review(request: Request, exam_id: str, flag: str = "", q: str = "", unresolved: int = 1,
+               order: str = "question", aid: int | None = None, after: int | None = None,
+               before: int | None = None):
+        with session() as s:
+            exam = get_exam(s, exam_id)
+            d = ExamData(s, exam)
+            sindex = {sub.id: sub.sheet_index for sub in d.subs}
+
+            def key(a: Answer):
+                qo = d.qorder.get(a.question, 999)
+                si = sindex.get(a.submission_id, 0)
+                return (qo, si, a.id) if order != "sheet" else (si, qo, a.id)
+
+            scope = [a for a in d.answers if (not q or a.question == q) and (not flag or flag in a.flags)]
+            scope.sort(key=key)
+            queue = [a for a in scope if not unresolved or d.is_open(a)]
+            # progress counts only answers that needed a human check
+            needing = [a for a in scope if a.status == "review" or d.resolved(a)]
+            by_id = {a.id: a for a in d.answers}
+            cur: Answer | None = None
+            if aid is not None and aid in by_id:
+                cur = by_id[aid]
+            elif queue and after is not None and after in by_id:
+                k = key(by_id[after])
+                cur = next((a for a in queue if key(a) > k), queue[0])
+            elif queue and before is not None and before in by_id:
+                k = key(by_id[before])
+                cur = next((a for a in reversed(queue) if key(a) < k), queue[-1])
+            elif queue:
+                cur = queue[0]
+            filters = {"flag": flag, "q": q, "unresolved": unresolved, "order": order}
+
+            def qs(**kw) -> str:
+                return urlencode({**filters, **kw})
+
+            ctx: dict[str, Any] = dict(exam=exam, spec=d.spec, d=d, tab="review", filters=filters,
+                                       queue_len=len(queue), scope_len=len(needing),
+                                       scope_resolved=sum(1 for a in needing if not d.is_open(a)),
+                                       a=None, qs=qs)
+            if cur is not None:
+                sub = d.sub_by_id[cur.submission_id]
+                qspec = d.qmap.get(cur.question)
+                pos = next((i for i, a in enumerate(queue) if a.id == cur.id), None)
+                if pos is not None:
+                    nxt = queue[(pos + 1) % len(queue)] if len(queue) > 1 else None
+                    prv = queue[pos - 1] if len(queue) > 1 else None
+                else:
+                    k = key(cur)
+                    nxt = next((a for a in queue if key(a) > k), queue[0] if queue else None)
+                    prv = next((a for a in reversed(queue) if key(a) < k), queue[-1] if queue else None)
+                bounds = crop_bounds(cur)
+                band = None
+                if bounds:
+                    y0, y1 = bounds
+                    band = {"top": (cur.y_top - y0) / (y1 - y0) * 100,
+                            "height": (cur.y_bottom - cur.y_top) / (y1 - y0) * 100}
+                full_band = None
+                if cur.y_top is not None and cur.y_bottom is not None:
+                    full_band = {"top": cur.y_top * 100, "height": (cur.y_bottom - cur.y_top) * 100}
+                pages = pages_of(sub)
+                pg = pages[cur.page] if 0 <= cur.page < len(pages) else None
+                is_open = d.is_open(cur)
+                accept_kind = points_kind(cur) if is_open else None
+                readers = answer_readings(cur)
+                header = sub.readings[0] if sub.readings else None
+                ctx.update(a=cur, sub=sub, qspec=qspec, pos=pos, nxt=nxt, prv=prv, band=band,
+                           full_band=full_band, cropped=bounds is not None, readers=readers,
+                           auto=cur.auto, kind=d.kind(cur), accept_kind=accept_kind, is_open=is_open,
+                           reasons=d.reasons(cur), resolved=d.resolved(cur),
+                           match_issues=d.match_issues(sub),
+                           student_name=d.name_of.get(sub.student_id) if sub.student_id else None,
+                           header=header, img_v=_page_version(pg.path) if pg else 0,
+                           norm_final=_norm(cur.final_text), norm=_norm)
+        return page(request, "review.html", **ctx)
+
+    @app.get("/exam/{exam_id}/sheet/{submission_id}", response_class=HTMLResponse)
+    def sheet(request: Request, exam_id: str, submission_id: int):
+        with session() as s:
+            exam = get_exam(s, exam_id)
+            d = ExamData(s, exam)
+            sub = d.sub_by_id.get(submission_id)
+            if sub is None:
+                raise HTTPException(404, "sheet not found")
+            pages = pages_of(sub)
+            answers = d.answers_by_sub.get(sub.id, [])
+            idx = d.subs.index(sub)
+            prev_sub = d.subs[idx - 1] if idx > 0 else None
+            next_sub = d.subs[idx + 1] if idx + 1 < len(d.subs) else None
+        return page(request, "sheet.html", exam=exam, spec=d.spec, d=d, sub=sub, pages=pages,
+                    page_v=[_page_version(p.path) for p in pages], answers=answers,
+                    total=d.total(sub), match=sub.match, readings=sub.readings,
+                    open_n=d.open_count(sub), match_issues=d.match_issues(sub),
+                    prev_sub=prev_sub, next_sub=next_sub, tab="students")
+
+    @app.get("/exam/{exam_id}/key", response_class=HTMLResponse)
+    def key_page(request: Request, exam_id: str, saved: int | None = None, changed: int | None = None):
+        with session() as s:
+            exam = get_exam(s, exam_id)
+            d = ExamData(s, exam)
+            st = exam_stats(d)
+        return page(request, "key.html", exam=exam, spec=d.spec, st=st, saved=saved, changed=changed,
+                    tab="key")
+
+    @app.post("/exam/{exam_id}/key")
+    async def key_save(request: Request, exam_id: str):
+        form = await request.form()
+        with session() as s:
+            exam = get_exam(s, exam_id)
+            spec = exam.spec
+            n_q = n_changed = 0
+            for i, q in enumerate(spec.questions):
+                raw = form.get(f"answers_{i}")
+                pts = form.get(f"points_{i}")
+                answers = None
+                if raw is not None:
+                    answers = [ln.strip() for ln in str(raw).splitlines() if ln.strip()]
+                    if not answers:
+                        raise HTTPException(400, f"Q{q.id} needs at least one accepted answer")
+                points = None
+                if pts not in (None, ""):
+                    try:
+                        points = float(str(pts))
+                    except ValueError:
+                        raise HTTPException(400, f"Q{q.id}: points must be a number")
+                _, ch, mod = update_question(s, exam, q.id, answers=answers, points=points, note="key editor")
+                n_q += mod
+                n_changed += ch
+            s.commit()
+        return RedirectResponse(f"/exam/{exam_id}/key?saved={n_q}&changed={n_changed}", status_code=303)
+
+    @app.get("/exam/{exam_id}/log", response_class=HTMLResponse)
+    def log(request: Request, exam_id: str, limit: int = 1000):
+        with session() as s:
+            exam = get_exam(s, exam_id)
+            rows = list(s.exec(select(ChangeLog).where(ChangeLog.exam_id == exam_id)
+                               .order_by(ChangeLog.id.desc()).limit(limit)))
+            d = ExamData(s, exam)
+            ans_sub = {a.id: a.submission_id for a in d.answers}
+        return page(request, "log.html", exam=exam, spec=d.spec, rows=rows, d=d, ans_sub=ans_sub, tab="log")
+
+    @app.get("/exam/{exam_id}/export.csv")
+    def export_csv(exam_id: str):
+        with session() as s:
+            exam = get_exam(s, exam_id)
+            d = ExamData(s, exam)
+            buf = io.StringIO()
+            w = csv.writer(buf)
+            w.writerow(["student_id", "name", "sheet", "total", "max_total", "open_flags", "reviewed"]
+                       + [f"Q{q.id}" for q in d.questions])
+            for st in d.students:
+                sub = d.primary_sub(st.student_id)
+                if sub is None:
+                    w.writerow([st.student_id, st.name, "", "", fmt_pts(d.max_total), "", ""]
+                               + [""] * len(d.questions))
+                    continue
+                by_q = {a.question: a for a in d.answers_by_sub.get(sub.id, [])}
+                w.writerow([st.student_id, st.name, sub.sheet_index + 1, fmt_pts(d.total(sub)),
+                            fmt_pts(d.max_total), d.open_count(sub), "yes" if sub.reviewed else "no"]
+                           + [fmt_pts(by_q[q.id].points) if q.id in by_q else "" for q in d.questions])
+        data = ("﻿" + buf.getvalue()).encode("utf-8")
+        fname = re.sub(r"[^A-Za-z0-9._-]+", "_", exam_id) + "_scores.csv"
+        return Response(data, media_type="text/csv; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="{fname}"'})
+
+    # ---------------------------------------------------------- images
+
+    @app.get("/img/sheet/{submission_id}/{page_no}")
+    def img_sheet(submission_id: int, page_no: int, y0: float | None = None, y1: float | None = None,
+                  w: int | None = 1600):
+        with session() as s:
+            sub = s.get(Submission, submission_id)
+            if sub is None:
+                raise HTTPException(404, "sheet not found")
+            pages = pages_of(sub)
+        if not 0 <= page_no < len(pages):
+            raise HTTPException(404, "page not found")
+        return _img_response(pages[page_no].path, y0, y1, w)
+
+    @app.get("/img/answer/{aid}")
+    def img_answer(aid: int, full: int = 0, w: int | None = 1600):
+        with session() as s:
+            a = s.get(Answer, aid)
+            if a is None:
+                raise HTTPException(404, "answer not found")
+            pages = pages_of(s.get(Submission, a.submission_id))
+        if not pages:
+            return Response(_placeholder("This sheet has no page images"), status_code=404,
+                            media_type="image/png")
+        pg = pages[a.page] if 0 <= a.page < len(pages) else pages[0]
+        b = None if full else crop_bounds(a)
+        return _img_response(pg.path, b[0] if b else None, b[1] if b else None, w)
+
+    # ---------------------------------------------------------- answer actions
+
+    def _resolve(s: Session, exam: Exam, a: Answer, points: float, note: str) -> None:
+        status = "correct" if a.max_points > 0 and points >= a.max_points - EPS else "wrong"
+        _set(s, exam.id, "answer", a, "points", points, note)
+        _set(s, exam.id, "answer", a, "status", status, note)
+        _set(s, exam.id, "answer", a, "points_overridden", True, note)
+
+    def _mark_accepted(s: Session, exam_id: str, a: Answer, value: bool, note: str) -> bool:
+        was = accepted_answers(s, exam_id).get(a.id, False)
+        if was == value:
+            return False
+        dbm.record_change(s, exam_id=exam_id, entity="answer", entity_id=a.id, field="accepted",
+                          old=was, new=value, note=note)
+        return True
+
+    @app.post("/api/answer/{aid}/accept")
+    def act_accept(aid: int):
+        """Confirm the grade as shown. Keeps points and status; only marks the answer checked,
+        so a later key change can still regrade it."""
+        with session() as s:
+            a, sub, exam, spec, q = load_answer(s, aid)
+            changed = _mark_accepted(s, exam.id, a, True, f"accepted {fmt_pts(a.points)}/{fmt_pts(a.max_points)}")
+            s.commit()
+            return {"ok": True, "changed": changed, "answer": answer_json(s, exam.id, a)}
+
+    @app.post("/api/answer/{aid}/mark")
+    async def act_mark(aid: int, request: Request):
+        data = await body(request)
+        status = data.get("status")
+        if status not in ("correct", "wrong"):
+            raise HTTPException(400, "status must be 'correct' or 'wrong'")
+        with session() as s:
+            a, sub, exam, spec, q = load_answer(s, aid)
+            _resolve(s, exam, a, a.max_points if status == "correct" else 0.0, f"marked {status}")
+            s.commit()
+            return {"ok": True, "answer": answer_json(s, exam.id, a)}
+
+    @app.post("/api/answer/{aid}/points")
+    async def act_points(aid: int, request: Request):
+        data = await body(request)
+        try:
+            pts = float(data.get("points"))
+        except (TypeError, ValueError):
+            raise HTTPException(400, "points must be a number")
+        with session() as s:
+            a, sub, exam, spec, q = load_answer(s, aid)
+            if pts < 0 or pts > a.max_points + EPS:
+                raise HTTPException(400, f"points must be between 0 and {fmt_pts(a.max_points)}")
+            _resolve(s, exam, a, pts, "points set manually")
+            s.commit()
+            return {"ok": True, "answer": answer_json(s, exam.id, a)}
+
+    @app.post("/api/answer/{aid}/text")
+    async def act_text(aid: int, request: Request):
+        data = await body(request)
+        text = str(data.get("text", "")).strip()
+        with session() as s:
+            a, sub, exam, spec, q = load_answer(s, aid)
+            note = "text corrected"
+            _set(s, exam.id, "answer", a, "final_text", text, note)
+            _set(s, exam.id, "answer", a, "text_overridden", True, note)
+            # a corrected reading should be regraded, so drop a manual score
+            _set(s, exam.id, "answer", a, "points_overridden", False, note)
+            _regrade(s, exam.id, a, q, spec.near_miss_distance, "regrade after text correction")
+            s.commit()
+            return {"ok": True, "answer": answer_json(s, exam.id, a)}
+
+    @app.post("/api/answer/{aid}/reset")
+    def act_reset(aid: int):
+        with session() as s:
+            a, sub, exam, spec, q = load_answer(s, aid)
+            note = "reset to auto-grade"
+            _set(s, exam.id, "answer", a, "text_overridden", False, note)
+            _set(s, exam.id, "answer", a, "points_overridden", False, note)
+            _mark_accepted(s, exam.id, a, False, note)
+            _regrade(s, exam.id, a, q, spec.near_miss_distance, note)
+            s.commit()
+            return {"ok": True, "answer": answer_json(s, exam.id, a)}
+
+    @app.post("/api/answer/{aid}/add-to-key")
+    async def act_add_to_key(aid: int, request: Request):
+        data = await body(request)
+        with session() as s:
+            a, sub, exam, spec, q = load_answer(s, aid)
+            text = str(data.get("text") or a.final_text).strip()
+            if not text:
+                raise HTTPException(400, "Nothing to add: the answer is blank")
+            same = (lambda x: x.strip() == text) if q.case_sensitive else (lambda x: _norm(x) == _norm(text))
+            added = not any(same(x) for x in q.answers)
+            n = changed = 0
+            if added:
+                n, changed, _ = update_question(s, exam, q.id, answers=[*q.answers, text],
+                                                note=f"added from answer {a.id}")
+            s.commit()
+            return {"ok": True, "added": added, "question": q.id, "text": text,
+                    "regraded": n, "changed": changed, "answer": answer_json(s, exam.id, a)}
+
+    # ---------------------------------------------------------- submission actions
+
+    @app.post("/api/submission/{sid}/assign")
+    async def act_assign(sid: int, request: Request):
+        data = await body(request)
+        new = (str(data.get("student_id") or "").strip()) or None
+        with session() as s:
+            sub = s.get(Submission, sid)
+            if sub is None:
+                raise HTTPException(404, "sheet not found")
+            if new is not None:
+                ok = s.exec(select(Student).where(Student.exam_id == sub.exam_id,
+                                                  Student.student_id == new)).first()
+                if ok is None:
+                    raise HTTPException(400, f"{new} is not on the roster for this exam")
+            if _set(s, sub.exam_id, "submission", sub, "student_id", new, "manual assignment"):
+                m = json.loads(sub.match_json or "{}") or {"sheet_index": sub.sheet_index, "candidates": [],
+                                                          "flags": []}
+                m.update(student_id=new, method="manual" if new else "unmatched", score=1.0 if new else 0.0)
+                sub.match_json = json.dumps(m, ensure_ascii=False)
+            s.commit()
+            return {"ok": True, "student_id": sub.student_id}
+
+    @app.post("/api/submission/{sid}/confirm-match")
+    def act_confirm_match(sid: int):
+        """A human checked the roster match and agrees with it."""
+        with session() as s:
+            sub = s.get(Submission, sid)
+            if sub is None:
+                raise HTTPException(404, "sheet not found")
+            if not sub.student_id:
+                raise HTTPException(400, "This sheet has no student to confirm; assign one instead")
+            m = json.loads(sub.match_json or "{}") or {"sheet_index": sub.sheet_index, "score": 1.0,
+                                                      "candidates": [], "flags": []}
+            old = m.get("method", "")
+            if old != "manual":
+                dbm.record_change(s, exam_id=sub.exam_id, entity="submission", entity_id=sub.id,
+                                  field="match.method", old=old, new="manual",
+                                  note=f"match to {sub.student_id} confirmed")
+                m.update(student_id=sub.student_id, method="manual")
+                sub.match_json = json.dumps(m, ensure_ascii=False)
+                s.add(sub)
+            s.commit()
+            return {"ok": True, "student_id": sub.student_id}
+
+    @app.post("/api/submission/{sid}/reviewed")
+    async def act_reviewed(sid: int, request: Request):
+        data = await body(request)
+        with session() as s:
+            sub = s.get(Submission, sid)
+            if sub is None:
+                raise HTTPException(404, "sheet not found")
+            _set(s, sub.exam_id, "submission", sub, "reviewed", bool(data.get("reviewed", True)))
+            s.commit()
+            return {"ok": True, "reviewed": sub.reviewed}
+
+    @app.post("/api/submission/{sid}/rotate")
+    async def act_rotate(sid: int, request: Request):
+        data = await body(request)
+        try:
+            page_no, deg = int(data.get("page", 0)), int(data.get("degrees", 90)) % 360
+        except (TypeError, ValueError):
+            raise HTTPException(400, "page and degrees must be integers")
+        if deg not in (90, 180, 270):
+            raise HTTPException(400, "degrees must be 90, 180 or 270")
+        with session() as s:
+            sub = s.get(Submission, sid)
+            if sub is None:
+                raise HTTPException(404, "sheet not found")
+            pages = json.loads(sub.pages_json)
+            if not 0 <= page_no < len(pages):
+                raise HTTPException(404, "page not found")
+            pg = pages[page_no]
+            ingest.rotate_page_file(pg["path"], deg)
+            old_rot = pg.get("rotation", 0)
+            pg["rotation"] = (old_rot + deg) % 360
+            if deg in (90, 270):
+                pg["width"], pg["height"] = pg.get("height"), pg.get("width")
+            dbm.record_change(s, exam_id=sub.exam_id, entity="submission", entity_id=sub.id,
+                              field=f"page{page_no}.rotation", old=old_rot, new=pg["rotation"],
+                              note=f"rotated {deg}° clockwise")
+            sub.pages_json = json.dumps(pages, ensure_ascii=False)
+            s.add(sub)
+            # answer positions were measured on the old orientation
+            for a in dbm.answers_for(s, sub.id):
+                if a.page != page_no or a.y_top is None or a.y_bottom is None:
+                    continue
+                if deg == 180:
+                    a.y_top, a.y_bottom = 1 - a.y_bottom, 1 - a.y_top
+                else:
+                    a.y_top = a.y_bottom = None
+                s.add(a)
+            s.commit()
+            return {"ok": True, "rotation": pg["rotation"]}
+
+    return app
+
+
+def serve(db_path: str | Path, host: str = "127.0.0.1", port: int = 8000) -> None:
+    """Run the dashboard. Refuses to run without a password when it could be
+    reachable from outside: a non-loopback host, or AUTOGRADE_REQUIRE_PASSWORD=1
+    (set by the systemd unit, since the Cloudflare tunnel exposes localhost)."""
+    import os
+
+    import uvicorn
+
+    from .auth import load_password
+    exposed = host not in ("127.0.0.1", "localhost", "::1") or os.environ.get("AUTOGRADE_REQUIRE_PASSWORD") == "1"
+    if exposed and not load_password():
+        raise SystemExit("refusing to serve without a password: set AUTOGRADE_PASSWORD or "
+                         "write it to data/.dashboard-password")
+    uvicorn.run(create_app(db_path), host=host, port=port, log_level="info", proxy_headers=True,
+                forwarded_allow_ips="127.0.0.1")
+
+
+if __name__ == "__main__":
+    import argparse
+
+    p = argparse.ArgumentParser(description="Serve the autograde review dashboard")
+    p.add_argument("db", help="path to the SQLite database")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8000)
+    args = p.parse_args()
+    serve(args.db, args.host, args.port)

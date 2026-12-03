@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+{% block title %}{{ exam.title }} | Auto-grade{% endblock %}
+{% block page %}exam{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>{{ exam.title }}</h1>
+</div>
+<div class="overview">
+  <div>{% include "_examsummary.html" %}</div>
+  <figure class="hist-fig big">{{ st.hist }}<figcaption>Score distribution, {{ st.sheets }} sheets{% if st.median is not none %}, median {{ st.median|pts }}{% endif %}</figcaption></figure>
+</div>
+
+<h2>Questions</h2>
+<p class="hint">A question most students got wrong usually means the key is wrong. Those rows are marked ⚠.</p>
+<table class="grid qtable">
+  <thead><tr>
+    <th>Q</th><th>Accepted answers</th><th class="r">Pts</th><th class="r">Need check</th><th>Accuracy</th>
+    <th>Most common wrong answers</th><th></th>
+  </tr></thead>
+  <tbody>
+  {% for qs in st.qstats %}{% set q = qs.q %}
+  <tr class="{% if qs.suspect %}suspect{% endif %}">
+    <td class="qid">Q{{ q.id }}<div class="muted sm">{{ q.type }}</div></td>
+    <td class="keycell">{% for a in q.answers %}<span class="keyans{% if loop.first %} canon{% endif %}">{{ a }}</span>{% endfor %}
+      {% if q.paper %}<div class="muted sm">{{ q.paper }}{% if q.source_label %}, {{ q.source_label }}{% endif %}</div>{% endif %}</td>
+    <td class="r num">{{ q.points|pts }}</td>
+    <td class="r num">{% if qs.open %}<a class="t-warn" href="/exam/{{ exam.id }}/review?q={{ q.id }}&unresolved=1">? {{ qs.open }}</a>{% else %}<span class="muted">0</span>{% endif %}</td>
+    <td class="acc">
+      {% set n = qs.n or 1 %}
+      <div class="stack" aria-hidden="true">
+        <span class="s-correct" style="width:{{ 100 * qs.kinds.get('correct', 0) / n }}%"></span><span class="s-partial" style="width:{{ 100 * qs.kinds.get('partial', 0) / n }}%"></span><span class="s-review" style="width:{{ 100 * qs.kinds.get('review', 0) / n }}%"></span><span class="s-wrong" style="width:{{ 100 * qs.kinds.get('wrong', 0) / n }}%"></span>
+      </div>
+      <div class="sm">
+        {% if qs.suspect %}<strong class="t-bad">⚠ {{ ((qs.acc or 0) * 100)|round|int }}% correct. Check the key.</strong>{% else %}<span class="num">{{ ((qs.acc or 0) * 100)|round|int }}%</span> correct{% endif %}
+        <span class="muted">✓{{ qs.kinds.get('correct', 0) }} ✗{{ qs.kinds.get('wrong', 0) }}</span>
+      </div>
+    </td>
+    <td>{% for t, c in qs.top_wrong %}<span class="wrongans">{{ t }} <b>×{{ c }}</b></span>{% else %}<span class="muted">—</span>{% endfor %}</td>
+    <td class="r nowrap">
+      <a href="/exam/{{ exam.id }}/review?q={{ q.id }}&unresolved=0">Review Q{{ q.id }}</a>
+    </td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+<p class="sm"><a href="/exam/{{ exam.id }}/key">Edit the answer key</a> to add an accepted answer for a whole question; every sheet is regraded and manual scores are kept.</p>
+{% endblock %}

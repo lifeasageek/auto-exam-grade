@@ -1,0 +1,185 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+{% block title %}Review{% if a %} Q{{ a.question }}{% endif %} | {{ exam.title }}{% endblock %}
+{% block page %}review{% endblock %}
+{% block mainclass %}review-main{% endblock %}
+{% block head %}{% if nxt %}<link rel="prefetch" href="/img/answer/{{ nxt.id }}">{% endif %}{% endblock %}
+{% block content %}
+<form class="review-bar" method="get" action="/exam/{{ exam.id }}/review">
+  <label class="field"><span>Question</span>
+    <select name="q" onchange="this.form.submit()">
+      <option value="">All</option>
+      {% for qq in spec.questions %}<option value="{{ qq.id }}" {% if filters.q == qq.id %}selected{% endif %}>Q{{ qq.id }}</option>{% endfor %}
+    </select></label>
+  <label class="field"><span>Flag</span>
+    <select name="flag" onchange="this.form.submit()">
+      <option value="">Any</option>
+      {% for f in FLAGS %}<option value="{{ f }}" {% if filters.flag == f %}selected{% endif %}>{{ FLAG_LABEL[f] }}</option>{% endfor %}
+    </select></label>
+  <label class="field"><span>Order</span>
+    <select name="order" onchange="this.form.submit()">
+      <option value="question" {% if filters.order != 'sheet' %}selected{% endif %}>By question</option>
+      <option value="sheet" {% if filters.order == 'sheet' %}selected{% endif %}>By sheet</option>
+    </select></label>
+  <input type="hidden" name="unresolved" value="0">
+  <label class="check"><input type="checkbox" name="unresolved" value="1" {% if filters.unresolved %}checked{% endif %} onchange="this.form.submit()"> Needs check only</label>
+  <div class="review-progress">
+    <span><b class="num">{{ scope_resolved }}</b> of {{ scope_len }} checked{% if pos is defined and pos is not none %}, item <b class="num">{{ pos + 1 }}</b> of {{ queue_len }} in queue{% elif a %}, not in the current queue{% endif %}</span>
+    {{ ui.progress(scope_resolved, scope_len, "Checked answers") }}
+  </div>
+</form>
+
+{% if not a %}
+<section class="done">
+  <p class="done-mark" aria-hidden="true">✓</p>
+  <h1>Nothing left to check with these filters</h1>
+  <p>{{ scope_resolved }} of {{ scope_len }} answers that needed a check have been checked.</p>
+  <p><a class="btn" href="/exam/{{ exam.id }}/review?unresolved=0">Browse all answers</a>
+     <a class="btn" href="/exam/{{ exam.id }}/students">Go to students</a></p>
+</section>
+{% else %}
+<div class="review">
+  <section class="crop-pane">
+    <div class="crop-head">
+      <div class="who">
+        {% if student_name %}<b class="who-name">{{ student_name }}</b> <span class="num muted">{{ sub.student_id }}</span>
+        {% else %}<b class="t-bad">! Unmatched sheet</b>{% if header %} <span class="muted">reads “{{ header.name_text }}” {{ header.student_id_text }}</span>{% endif %}{% endif %}
+        <a href="/exam/{{ exam.id }}/sheet/{{ sub.id }}" class="sm">Sheet {{ sub.sheet_index + 1 }} <kbd>O</kbd></a>
+        {% if match_issues %}<a class="pill pill-bad sm" href="/exam/{{ exam.id }}/sheet/{{ sub.id }}" title="Fix the student match on the sheet page"><span aria-hidden="true">!</span> {{ match_issues|join("; ") }}</a>{% endif %}
+      </div>
+      <button type="button" class="btn btn-quiet" id="toggle-full" aria-pressed="false">Full page <kbd>F</kbd></button>
+    </div>
+    <div class="paper" id="paper" data-full="0">
+      <div class="paper-crop">
+        <img src="/img/answer/{{ a.id }}?v={{ img_v }}" alt="Handwriting for Q{{ a.question }}">
+        {% if band %}<span class="band" style="top:{{ band.top }}%;height:{{ band.height }}%" aria-hidden="true"></span>{% endif %}
+      </div>
+      <div class="paper-full">
+        <img src="/img/answer/{{ a.id }}?full=1&v={{ img_v }}" alt="Full page" loading="lazy">
+        {% if full_band %}<span class="band" style="top:{{ full_band.top }}%;height:{{ full_band.height }}%" aria-hidden="true"></span>{% endif %}
+      </div>
+    </div>
+    {% if not cropped %}<p class="sm muted">Answer position unknown, showing the whole page.</p>{% endif %}
+
+    <div class="readers">
+      <h3>Readers</h3>
+      {% for r in readers %}
+      {% set differs = norm(r.text or "") != norm_final %}
+      <div class="reader{% if differs %} differs{% endif %}">
+        <span class="reader-name">{{ r.reader or ("reader " ~ loop.index) }}</span>
+        <span class="reader-text">{% if r.blank or not r.text %}<span class="muted">(blank)</span>{% else %}{{ r.text }}{% endif %}</span>
+        {% if differs %}<span class="t-warn sm" title="Differs from the graded text">≠ graded text</span>{% endif %}
+        {% if r.confidence %}<span class="conf conf-{{ r.confidence }}">{{ r.confidence }} confidence</span>{% endif %}
+        {% if r.crossed_out %}<div class="reader-extra">Crossed out: {% for x in r.crossed_out %}<s>{{ x }}</s>{% if not loop.last %}, {% endif %}{% endfor %}</div>{% endif %}
+        {% if r.hedges %}<div class="reader-extra">Hedges: {{ r.hedges|join(", ") }}</div>{% endif %}
+        {% if r.extra_text %}<div class="reader-extra">Extra: {{ r.extra_text }}</div>{% endif %}
+      </div>
+      {% else %}
+      <p class="muted sm">No reader output stored for this answer.</p>
+      {% endfor %}
+    </div>
+  </section>
+
+  <aside class="judge">
+    <div class="qline">
+      <h1>Q{{ a.question }}</h1>
+      {% if qspec %}<span class="muted">{{ qspec.type }}, {{ qspec.points|pts }} pt</span>{% endif %}
+      {% if qspec and qspec.paper %}<span class="muted sm">{{ qspec.paper }}</span>{% endif %}
+    </div>
+
+    <section class="keycard" aria-label="Answer key">
+      <h2>Answer key</h2>
+      {% if qspec %}
+      <p class="key-canon">{{ qspec.answers[0] if qspec.answers else "—" }}</p>
+      {% if qspec.answers|length > 1 %}
+      <p class="key-alts"><span class="muted">Also accepted:</span> {% for x in qspec.answers[1:] %}<span class="keyans">{{ x }}</span>{% endfor %}</p>
+      {% endif %}
+      {% if auto and auto.matched_answer %}<p class="sm muted">Auto-grade compared against “{{ auto.matched_answer }}”.</p>{% endif %}
+      {% if qspec.tolerance %}<p class="sm muted">Tolerance ±{{ qspec.tolerance }}</p>{% endif %}
+      {% if qspec.prompt or qspec.options %}
+      <details class="prompt" id="prompt">
+        <summary>Question text <kbd>Q</kbd></summary>
+        {{ qspec.prompt|md }}
+        {% if qspec.options %}<ol class="options">{% for o in qspec.options %}<li>{{ o }}</li>{% endfor %}</ol>{% endif %}
+      </details>
+      {% endif %}
+      {% else %}
+      <p class="t-bad">This question is not in the answer key.</p>
+      {% endif %}
+    </section>
+
+    <section class="grade">
+      <div class="grade-line">
+        {{ ui.badge(kind) }}
+        <span class="score num"><b>{{ a.points|pts }}</b> / {{ a.max_points|pts }}</span>
+        {{ ui.manual(a) }}{% if resolved %} {{ ui.checked(a) }}{% endif %}
+      </div>
+      {% if reasons %}
+      <ul class="reasons{% if is_open %} open{% endif %}" aria-label="{{ 'Why it needs a check' if is_open else 'Notes from the auto-grade' }}">
+        {% for r in reasons %}<li>{{ r }}</li>{% endfor %}
+      </ul>
+      {% endif %}
+
+      <form class="inline-edit" id="text-form" data-post="/api/answer/{{ a.id }}/text" data-next="after">
+        <label for="text-input">Graded text <kbd>E</kbd></label>
+        <div class="row">
+          <input id="text-input" name="text" value="{{ a.final_text }}" autocomplete="off" spellcheck="false" lang="ko">
+          <button class="btn" type="submit">Regrade</button>
+        </div>
+      </form>
+      <form class="inline-edit" id="points-form" data-post="/api/answer/{{ a.id }}/points" data-next="after">
+        <label for="points-input">Points <kbd>P</kbd></label>
+        <div class="row">
+          <input id="points-input" name="points" type="number" step="0.25" min="0" max="{{ a.max_points }}" value="{{ a.points|pts }}">
+          <span class="muted">/ {{ a.max_points|pts }}</span>
+          <button class="btn" type="submit">Set</button>
+        </div>
+      </form>
+    </section>
+
+    <div class="actions" role="group" aria-label="Decide">
+      <button type="button" class="act act-accept" data-post="/api/answer/{{ a.id }}/accept" data-next="after" data-key="accept">
+        <kbd>A</kbd><span>Accept{% if accept_kind %} as {{ STATUS_LABEL[accept_kind]|lower }}{% endif %}</span></button>
+      <button type="button" class="act act-correct" data-post="/api/answer/{{ a.id }}/mark" data-body='{"status":"correct"}' data-next="after" data-key="correct">
+        <kbd>C</kbd><span><span aria-hidden="true">✓</span> Correct</span></button>
+      <button type="button" class="act act-wrong" data-post="/api/answer/{{ a.id }}/mark" data-body='{"status":"wrong"}' data-next="after" data-key="wrong">
+        <kbd>W</kbd><span><span aria-hidden="true">✗</span> Wrong</span></button>
+    </div>
+    <div class="actions-2">
+      <button type="button" class="btn" data-post="/api/answer/{{ a.id }}/add-to-key" data-next="after" data-key="addkey"
+        {% if not a.final_text %}disabled{% endif %}
+        data-confirm="Add “{{ a.final_text }}” to the accepted answers for Q{{ a.question }} and regrade every sheet? Manual scores are kept.">
+        <kbd>+</kbd> Add “{{ a.final_text|truncate(24) }}” to key</button>
+      <button type="button" class="btn btn-quiet" data-post="/api/answer/{{ a.id }}/reset" data-next="self" data-key="reset"
+        {% if not (a.text_overridden or a.points_overridden) %}disabled{% endif %}><kbd>R</kbd> Reset to auto</button>
+    </div>
+    <nav class="pager">
+      {% if prv %}<a class="btn btn-quiet" id="prev" href="/exam/{{ exam.id }}/review?{{ qs(aid=prv.id) }}"><kbd>K</kbd> Previous</a>{% endif %}
+      {% if nxt %}<a class="btn btn-quiet" id="next" href="/exam/{{ exam.id }}/review?{{ qs(aid=nxt.id) }}">Skip <kbd>J</kbd></a>{% endif %}
+    </nav>
+  </aside>
+</div>
+
+<footer class="keymap" aria-label="Keyboard shortcuts">
+  <span><kbd>A</kbd>/<kbd>Enter</kbd> accept</span>
+  <span><kbd>C</kbd> correct</span>
+  <span><kbd>W</kbd> wrong</span>
+  <span><kbd>E</kbd> edit text</span>
+  <span><kbd>P</kbd> points</span>
+  <span><kbd>+</kbd> add to key</span>
+  <span><kbd>R</kbd> reset</span>
+  <span><kbd>J</kbd>/<kbd>→</kbd> skip</span>
+  <span><kbd>K</kbd>/<kbd>←</kbd> back</span>
+  <span><kbd>F</kbd> full page</span>
+  <span><kbd>Q</kbd> question</span>
+  <span><kbd>O</kbd> open sheet</span>
+  <span><kbd>Esc</kbd> cancel edit</span>
+</footer>
+<script id="review-data" type="application/json">{{ {
+  "aid": a.id,
+  "after": "/exam/" ~ exam.id ~ "/review?" ~ qs(after=a.id),
+  "self": "/exam/" ~ exam.id ~ "/review?" ~ qs(aid=a.id),
+  "sheet": "/exam/" ~ exam.id ~ "/sheet/" ~ sub.id
+}|tojson }}</script>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% import "_ui.html" as ui %}
+{% block title %}Answer key | {{ exam.title }}{% endblock %}
+{% block page %}key{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Answer key</h1>
+  {% if saved is not none %}<p class="notice"><span aria-hidden="true">✓</span> Saved {{ saved }} question{{ "" if saved == 1 else "s" }}; {{ changed }} answer{{ "" if changed == 1 else "s" }} changed after regrading. Manual scores were kept.</p>{% endif %}
+</div>
+<p class="hint">One accepted answer per line; the first line is the canonical answer. Saving regrades every answer to a changed question. Scores set by hand stay as they are.</p>
+<form method="post" action="/exam/{{ exam.id }}/key" class="keyform">
+<table class="grid keytable">
+  <thead><tr><th>Q</th><th>Question</th><th>Accepted answers</th><th class="r">Points</th><th>Accuracy and common wrong answers</th></tr></thead>
+  <tbody>
+  {% for q in spec.questions %}{% set qs = st.qstats[loop.index0] %}
+  <tr class="{% if qs.suspect %}suspect{% endif %}">
+    <td class="qid">Q{{ q.id }}<div class="muted sm">{{ q.type }}</div></td>
+    <td class="prompt-cell">{% if q.prompt %}{{ q.prompt|md }}{% else %}<span class="muted">—</span>{% endif %}
+      {% if q.options %}<ol class="options sm">{% for o in q.options %}<li>{{ o }}</li>{% endfor %}</ol>{% endif %}
+      {% if q.paper %}<div class="muted sm">{{ q.paper }}</div>{% endif %}</td>
+    <td><textarea name="answers_{{ loop.index0 }}" rows="{{ [q.answers|length + 1, 2]|max }}" lang="ko" spellcheck="false">{{ q.answers|join("\n") }}</textarea></td>
+    <td class="r"><input name="points_{{ loop.index0 }}" type="number" step="0.25" min="0" value="{{ q.points|pts }}" class="pts"></td>
+    <td class="sm">
+      {% if qs.suspect %}<strong class="t-bad">⚠ {{ ((qs.acc or 0) * 100)|round|int }}% correct</strong>{% else %}{{ ((qs.acc or 0) * 100)|round|int }}% correct{% endif %}
+      <div>{% for t, c in qs.top_wrong %}<span class="wrongans">{{ t }} <b>×{{ c }}</b></span>{% endfor %}</div>
+    </td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+<div class="form-foot"><button class="btn btn-primary" type="submit">Save and regrade</button></div>
+</form>
+{% endblock %}
