@@ -1065,3 +1065,19 @@ table.grid.gradebook { border: 0; border-radius: 0; overflow: visible; width: 10
 .ab-groups td.num { white-space: nowrap; }
 .ab-dates .chip.is-cur .ab-n { background: #fff; }
 .ab-dates .chip.is-cur .ab-n-open { color: var(--warn); }
+
+/* ---------------------------------------------------------------- answer boxes
+   When the reader gave the horizontal extent of an answer, its overlay is a box around
+   that answer only (several answers can share a line of a printed answer sheet). */
+.region.box { right: auto; border-width: 2px; border-style: solid; border-radius: 3px; }
+.region.box.r-review { border-width: 2px; border-style: dashed; }
+.region.box span {
+  top: auto; bottom: 100%; right: auto; left: -2px; margin-bottom: 1px;
+  white-space: nowrap; font-size: 11px; display: none; z-index: 2;
+}
+.region.box.hl span, .region.box:hover span { display: block; }
+.region.box.hl, .region.box:hover { z-index: 3; }
+.band.box {
+  right: auto; border: 2px solid var(--key); border-radius: 3px;
+  background: rgba(29, 78, 158, .08);
+}

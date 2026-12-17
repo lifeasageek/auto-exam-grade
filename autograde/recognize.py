@@ -108,7 +108,10 @@ when you are guessing, or when it is unclear which of several answers is final. 
 ## Position
 For each answer, give `page` (0-based page index) and the approximate vertical extent of the answer's \
 writing, label included, as `y_top` and `y_bottom`: fractions of the page height, where 0 is the top \
-edge and 1 the bottom edge.
+edge and 1 the bottom edge. Also give the horizontal extent of the student's handwritten answer \
+itself (not the printed or written label) as `x_left` and `x_right`: fractions of the page width, \
+where 0 is the left edge and 1 the right edge. Several answers can share one line, so this tells \
+them apart. For a blank answer, give the extent of the empty space or underline where it belongs.
 
 ## Page orientation and problems
 For each page, report `orientation`: "upright" if the writing reads normally, otherwise \
@@ -166,9 +169,11 @@ RESPONSE_SCHEMA: dict[str, Any] = {
                     "confidence": _CONF,
                     "y_top": {"type": "number"},
                     "y_bottom": {"type": "number"},
+                    "x_left": {"type": "number"},
+                    "x_right": {"type": "number"},
                 },
                 "required": ["label_as_written", "question", "page", "final_answer", "blank", "crossed_out",
-                             "hedges", "extra_text", "confidence", "y_top", "y_bottom"],
+                             "hedges", "extra_text", "confidence", "y_top", "y_bottom", "x_left", "x_right"],
                 "additionalProperties": False,
             },
         },
@@ -341,6 +346,11 @@ def to_sheet_reading(raw: dict[str, Any], sheet: SheetImages, spec: ExamSpec, re
         y0, y1 = _clamp01(a.get("y_top")), _clamp01(a.get("y_bottom"))
         if y0 is not None and y1 is not None and y0 > y1:
             y0, y1 = y1, y0
+        x0, x1 = _clamp01(a.get("x_left")), _clamp01(a.get("x_right"))
+        if x0 is not None and x1 is not None and x0 > x1:
+            x0, x1 = x1, x0
+        if x0 is None or x1 is None:
+            x0 = x1 = None
         try:
             page = min(max(int(a.get("page", 0)), 0), n_pages - 1)
         except (TypeError, ValueError):
@@ -354,7 +364,7 @@ def to_sheet_reading(raw: dict[str, Any], sheet: SheetImages, spec: ExamSpec, re
             hedges=[str(h) for h in a.get("hedges") or [] if str(h).strip()],
             extra_text=str(a.get("extra_text") or "").strip(),
             confidence=conf,
-            y_top=y0, y_bottom=y1, page=page,
+            y_top=y0, y_bottom=y1, x_left=x0, x_right=x1, page=page,
         )
         if ans.blank:
             ans.text = ""

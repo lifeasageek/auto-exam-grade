@@ -31,8 +31,9 @@
         <img src="/img/sheet/{{ sub.id }}/{{ pi }}?v={{ page_v[pi] }}" alt="Page {{ pi + 1 }}">
         {% for a in answers if a.page == pi and a.y_top is not none and a.y_bottom is not none %}
         {% set k = d.kind(a) %}
-        <a class="region r-{{ k }}" href="#ans-{{ a.id }}" data-aid="{{ a.id }}"
-           style="top:{{ a.y_top * 100 }}%;height:{{ (a.y_bottom - a.y_top) * 100 }}%"
+        {% set xs = xstyle(a) %}
+        <a class="region r-{{ k }}{% if xs %} box{% endif %}" href="#ans-{{ a.id }}" data-aid="{{ a.id }}"
+           style="top:{{ a.y_top * 100 }}%;height:{{ (a.y_bottom - a.y_top) * 100 }}%{{ xs }}"
            title="Q{{ a.question }}: {{ STATUS_LABEL[k] }}{% if k == 'review' %}. {{ d.reasons(a)|join('; ') }}{% endif %}">
           <span>{{ STATUS_ICON[k] }} Q{{ a.question }}{% if k == 'review' %} needs check{% endif %}</span></a>
         {% endfor %}

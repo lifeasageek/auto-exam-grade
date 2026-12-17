@@ -258,6 +258,24 @@ def test_key_editor_saves_and_regrades(env):
 
 # ------------------------------------------------------------------ sheets and students
 
+def test_answer_with_x_extent_is_drawn_as_a_box(env):
+    client, engine = env
+    a = next(x for x in _answers(engine) if x.y_top is not None)
+    with _session(engine) as s:
+        row = s.get(dbm.Answer, a.id)
+        rs = json.loads(row.readings_json)
+        rs[0].update(x_left=0.30, x_right=0.40, page=row.page)
+        row.readings_json = json.dumps(rs)
+        s.add(row)
+        s.commit()
+        sub = s.get(dbm.Submission, row.submission_id)
+    page = client.get(f"/exam/{EID}/students?s={sub.id}").text
+    assert f'data-aid="{a.id}"' in page
+    assert "left:28.50%;width:13.00%" in page  # padded by 1.5% on each side
+    assert 'class="region r-' in page and ' box"' in page
+    review = client.get(f"/exam/{EID}/review?aid={a.id}").text
+    assert 'class="band box"' in review and "left:28.50%" in review
+
 def test_assign_student_and_confirm_match(env):
     client, engine = env
     unmatched = next(s for s in _subs(engine) if s.student_id is None)

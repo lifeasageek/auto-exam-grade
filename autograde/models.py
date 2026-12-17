@@ -92,6 +92,10 @@ class AnswerReading(BaseModel):
     # approximate vertical extent on the page, as fractions of page height (0 = top)
     y_top: float | None = None
     y_bottom: float | None = None
+    # horizontal extent of the student's writing (fractions of page width, 0 = left edge);
+    # None from readers that only give the vertical extent
+    x_left: float | None = None
+    x_right: float | None = None
     page: int = 0  # index into SheetImages.pages
 
 

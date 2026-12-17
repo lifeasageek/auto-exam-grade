@@ -220,6 +220,32 @@ def answer_readings(a: Answer) -> list[dict]:
     return [r for r in rs if isinstance(r, dict)]
 
 
+X_PAD = 0.015  # margin around the reader's horizontal extent; positions are approximate
+X_MIN = 0.06   # never draw a box narrower than this (fraction of page width)
+
+
+def answer_x(a: Answer) -> tuple[float, float] | None:
+    """Horizontal extent of an answer (fractions of page width), padded, from the first
+    reading on the answer's page that gives one; None: draw the whole line."""
+    for r in answer_readings(a):
+        x0, x1 = r.get("x_left"), r.get("x_right")
+        if not (isinstance(x0, (int, float)) and isinstance(x1, (int, float))) or r.get("page", a.page) != a.page:
+            continue
+        x0, x1 = sorted((max(0.0, min(1.0, x0)), max(0.0, min(1.0, x1))))
+        x0, x1 = max(0.0, x0 - X_PAD), min(1.0, x1 + X_PAD)
+        if x1 - x0 < X_MIN:
+            grow = (X_MIN - (x1 - x0)) / 2
+            x0, x1 = max(0.0, x0 - grow), min(1.0, x1 + grow)
+        return x0, x1
+    return None
+
+
+def xstyle(a: Answer) -> str:
+    """CSS for an overlay's horizontal extent ("" = full width), appended to its top/height."""
+    x = answer_x(a)
+    return f";left:{x[0] * 100:.2f}%;width:{(x[1] - x[0]) * 100:.2f}%" if x else ""
+
+
 def crop_bounds(a: Answer) -> tuple[float, float] | None:
     """Vertical crop (fractions of page height) around an answer, with generous margin."""
     if a.y_top is None or a.y_bottom is None:
@@ -1160,7 +1186,7 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
         if isinstance(n, (int, float)) else ""
     env.globals.update(STATUS_ICON=STATUS_ICON, STATUS_LABEL=STATUS_LABEL, FLAG_LABEL=FLAG_LABEL,
                        FLAGS=UI_FLAGS, choice_option=choice_option, matched_answer=matched_answer,
-                       typo_target=typo_target, typo_diff=typo_diff, how_label=how_label,
+                       typo_target=typo_target, typo_diff=typo_diff, how_label=how_label, xstyle=xstyle,
                        short_date=short_date, plural=plural, points_kind=points_kind,
                        sync_button=sync_button, pending_steps=pending_steps,
                        asset_v=int(max(f.stat().st_mtime for f in (HERE / "static").iterdir())))
@@ -2050,6 +2076,11 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
                     continue
                 if deg == 180:
                     a.y_top, a.y_bottom = 1 - a.y_bottom, 1 - a.y_top
+                    rs = answer_readings(a)
+                    for r in rs:
+                        if isinstance(r.get("x_left"), (int, float)) and isinstance(r.get("x_right"), (int, float)):
+                            r["x_left"], r["x_right"] = 1 - r["x_right"], 1 - r["x_left"]
+                    a.readings_json = json.dumps(rs, ensure_ascii=False)
                 else:
                     a.y_top = a.y_bottom = None
                 s.add(a)

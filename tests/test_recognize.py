@@ -56,7 +56,8 @@ def model_json(**over) -> dict:
         "answers": [
             {"label_as_written": "Q1.", "question": "1", "page": 0, "final_answer": "asynchronusly",
              "blank": False, "crossed_out": ["sync"], "hedges": ["independently?"],
-             "extra_text": "비동기라서", "confidence": "high", "y_top": 0.1, "y_bottom": 0.15},
+             "extra_text": "비동기라서", "confidence": "high", "y_top": 0.1, "y_bottom": 0.15,
+             "x_left": 0.6, "x_right": 0.2},
             {"label_as_written": "#2", "question": "#2", "page": 0, "final_answer": "②",
              "blank": False, "crossed_out": ["①"], "hedges": [], "extra_text": "",
              "confidence": "medium", "y_top": 0.3, "y_bottom": 0.2},
@@ -159,6 +160,8 @@ def test_response_maps_to_sheet_reading(tmp_path):
     assert a1.crossed_out == ["sync"] and a1.hedges == ["independently?"]
     assert a1.extra_text == "비동기라서" and a1.confidence == "high"
     assert (a1.y_top, a1.y_bottom, a1.page) == (0.1, 0.15, 0)
+    assert (a1.x_left, a1.x_right) == (0.2, 0.6)  # swapped into order
+    assert (a2.x_left, a2.x_right) == (None, None)  # not given: whole line
 
     assert a2.text == "2" and a2.crossed_out == ["1"]  # circled digits -> plain digits
     assert (a2.y_top, a2.y_bottom) == (0.2, 0.3)       # swapped into order

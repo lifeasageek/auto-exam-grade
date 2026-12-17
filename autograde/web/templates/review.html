@@ -52,11 +52,12 @@
     <div class="paper" id="paper" data-full="0">
       <div class="paper-crop">
         <img src="/img/answer/{{ a.id }}?v={{ img_v }}" alt="Handwriting for Q{{ a.question }}">
-        {% if band %}<span class="band" style="top:{{ band.top }}%;height:{{ band.height }}%" aria-hidden="true"></span>{% endif %}
+        {% set xs = xstyle(a) %}
+        {% if band %}<span class="band{% if xs %} box{% endif %}" style="top:{{ band.top }}%;height:{{ band.height }}%{{ xs }}" aria-hidden="true"></span>{% endif %}
       </div>
       <div class="paper-full">
         <img src="/img/answer/{{ a.id }}?full=1&v={{ img_v }}" alt="Full page" loading="lazy">
-        {% if full_band %}<span class="band" style="top:{{ full_band.top }}%;height:{{ full_band.height }}%" aria-hidden="true"></span>{% endif %}
+        {% if full_band %}<span class="band{% if xs %} box{% endif %}" style="top:{{ full_band.top }}%;height:{{ full_band.height }}%{{ xs }}" aria-hidden="true"></span>{% endif %}
       </div>
     </div>
     {% if not cropped %}<p class="sm muted">Answer position unknown, showing the whole page.</p>{% endif %}

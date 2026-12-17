@@ -66,8 +66,9 @@
       <div class="page-img">
         <img src="/img/sheet/{{ sub.id }}/{{ pi }}?v={{ sel.page_v[pi] }}&w=1000" alt="Page {{ pi + 1 }}">
         {% for v in sel.answers if v.a.page == pi and v.a.y_top is not none and v.a.y_bottom is not none %}
-        <a class="region r-{{ v.kind }}" href="#card-{{ v.a.id }}" data-aid="{{ v.a.id }}"
-           style="top:{{ v.a.y_top * 100 }}%;height:{{ (v.a.y_bottom - v.a.y_top) * 100 }}%"
+        {% set xs = xstyle(v.a) %}
+        <a class="region r-{{ v.kind }}{% if xs %} box{% endif %}" href="#card-{{ v.a.id }}" data-aid="{{ v.a.id }}"
+           style="top:{{ v.a.y_top * 100 }}%;height:{{ (v.a.y_bottom - v.a.y_top) * 100 }}%{{ xs }}"
            title="Q{{ v.a.question }}: {{ STATUS_LABEL[v.kind] }}{% if v.open %}. {{ v.reasons|join('; ') }}{% endif %}">
           <span>{{ STATUS_ICON[v.kind] }} Q{{ v.a.question }}</span></a>
         {% endfor %}
@@ -95,7 +96,7 @@
       {% if v.typo_target %}<p class="card-typo">{{ ui.typo(a, v.typo_target) }}</p>{% endif %}
       <div class="card-crop">
         <img src="/img/answer/{{ a.id }}?v={{ sel.page_v[a.page] if a.page < sel.page_v|length else 0 }}&w=1200" alt="Handwriting for Q{{ a.question }}" loading="lazy">
-        {% if v.band %}<span class="band" style="top:{{ v.band.top }}%;height:{{ v.band.height }}%" aria-hidden="true"></span>{% endif %}
+        {% if v.band %}{% set xs = xstyle(a) %}<span class="band{% if xs %} box{% endif %}" style="top:{{ v.band.top }}%;height:{{ v.band.height }}%{{ xs }}" aria-hidden="true"></span>{% endif %}
       </div>
       <div class="card-grid">
         <div class="card-read">
