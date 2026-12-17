@@ -79,7 +79,7 @@ def question_groups(d, q, file_q=None) -> dict[str, Any]:
             sub = d.sub_by_id.get(a.submission_id)
             sid = sub.student_id if sub else None
             rows.append({
-                "aid": a.id, "sub_id": a.submission_id, "student_id": sid,
+                "aid": a.id, "ans": a, "sub_id": a.submission_id, "student_id": sid,
                 "name": d.name_of.get(sid, "?") if sid else f"Sheet {sub.sheet_index + 1}" if sub else "?",
                 "kind": _kind(a), "open": d.is_open(a), "points": a.points, "max": a.max_points,
                 "overridden": a.points_overridden, "text": a.final_text or "", "flags": list(a.flags),

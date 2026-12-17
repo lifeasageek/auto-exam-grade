@@ -1045,8 +1045,15 @@ table.grid.gradebook { border: 0; border-radius: 0; overflow: visible; width: 10
 .ab-hand { margin-left: 3px; color: var(--part); }
 .ab-hw summary { cursor: pointer; color: var(--key); display: inline-block; }
 .ab-hw-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
-.ab-hw figure { margin: 0; max-width: 260px; }
+.ab-hw figure { margin: 0; max-width: 320px; }
 .ab-hw img { display: block; max-width: 100%; border: 1px solid var(--rule); background: #fff; }
+.ab-hw-img { position: relative; display: block; }
+.ab-hw-box {
+  position: absolute; pointer-events: none; left: 0; right: 0;
+  border: 2px solid var(--key); border-radius: 3px; background: rgba(29, 78, 158, .10);
+}
+.ab-hw-box:not(.ab-hw-line) { right: auto; }
+.ab-hw-line { border-width: 0 0 0 4px; border-radius: 0; }
 .ab-act { white-space: nowrap; text-align: right; }
 .ab-act .btn { margin: 0 0 4px 4px; }
 .btn-correct-soft { color: var(--ok); border-color: #a9d4b8; background: var(--ok-tint); }

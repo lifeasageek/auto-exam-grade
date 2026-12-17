@@ -86,7 +86,7 @@
         {% for r in g.rows %}<a class="ab-st ab-st-{{ r.kind }}{% if r.open %} ab-st-open{% endif %}" href="/exam/{{ cur.exam_id }}/review?aid={{ r.aid }}&amp;unresolved=0"
            title="{{ r.name }}{% if r.student_id %} {{ r.student_id }}{% endif %}: {{ r.points|pts }}/{{ r.max|pts }}{% if r.overridden %} (set by hand){% endif %}{% if r.open %}, to check{% endif %}{% if r.text.strip() != g.text %} · wrote “{{ r.text }}”{% endif %}">{{ r.name }}{% if r.overridden %}<span class="ab-hand" aria-label="set by hand">✎</span>{% endif %}</a>{% endfor %}
         {% if not g.blank %}<details class="ab-hw"><summary class="sm">handwriting</summary>
-          <div class="ab-hw-list">{% for r in g.rows %}<figure><img src="/img/answer/{{ r.aid }}?w=520" alt="Answer of {{ r.name }}" loading="lazy"><figcaption class="sm">{{ r.name }}</figcaption></figure>{% endfor %}</div>
+          <div class="ab-hw-list">{% for r in g.rows %}{% set fv = focus_view(r.ans) %}<figure><span class="ab-hw-img"><img src="/img/answer/{{ r.aid }}?w=520{{ fv.q if fv else '' }}" alt="Answer of {{ r.name }}" loading="lazy">{% if fv %}<span class="ab-hw-box{% if not fv.box %} ab-hw-line{% endif %}" style="{{ fv.style }}" aria-hidden="true"></span>{% endif %}</span><figcaption class="sm">{{ r.name }}</figcaption></figure>{% endfor %}</div>
         </details>{% endif %}
       </td>
       <td class="ab-act">

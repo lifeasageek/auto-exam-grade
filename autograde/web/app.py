@@ -246,6 +246,36 @@ def xstyle(a: Answer) -> str:
     return f";left:{x[0] * 100:.2f}%;width:{(x[1] - x[0]) * 100:.2f}%" if x else ""
 
 
+FOCUS_CTX = 0.2   # page width kept on each side of the answer in a focused thumbnail
+FOCUS_MIN = 0.5   # a focused thumbnail shows at least this much of the page width
+
+
+def focus_view(a: Answer) -> dict[str, Any] | None:
+    """A thumbnail around one answer (course Answers tab): the vertical crop, cut sideways
+    to the answer plus some context, and where the answer's box sits in it (percent).
+    None: the answer has no position, the thumbnail is the whole page and has no box."""
+    b = crop_bounds(a)
+    if b is None:
+        return None
+    y0, y1 = b
+    top, bot = sorted((max(0.0, min(1.0, a.y_top)), max(0.0, min(1.0, a.y_bottom))))
+    x = answer_x(a)
+    ax0, ax1 = x if x else (0.0, 1.0)
+    cx0, cx1 = max(0.0, ax0 - FOCUS_CTX), min(1.0, ax1 + FOCUS_CTX)
+    if cx1 - cx0 < FOCUS_MIN:
+        grow = FOCUS_MIN - (cx1 - cx0)
+        cx0 = max(0.0, cx0 - grow / 2)
+        cx1 = min(1.0, cx0 + FOCUS_MIN)
+        cx0 = max(0.0, cx1 - FOCUS_MIN)
+    q = f"&x0={cx0:.4f}&x1={cx1:.4f}" if x and (cx0 > 0 or cx1 < 1) else ""
+    if not q:
+        cx0, cx1 = 0.0, 1.0
+    pc = lambda v, lo, hi: (v - lo) / (hi - lo) * 100  # noqa: E731
+    style = (f"top:{pc(top, y0, y1):.2f}%;height:{(bot - top) / (y1 - y0) * 100:.2f}%"
+             + (f";left:{pc(ax0, cx0, cx1):.2f}%;width:{(ax1 - ax0) / (cx1 - cx0) * 100:.2f}%" if x else ""))
+    return {"q": q, "style": style, "box": bool(x)}
+
+
 def crop_bounds(a: Answer) -> tuple[float, float] | None:
     """Vertical crop (fractions of page height) around an answer, with generous margin."""
     if a.y_top is None or a.y_bottom is None:
@@ -1143,7 +1173,8 @@ def _png(img: Image.Image, max_w: int | None = None) -> bytes:
     return buf.getvalue()
 
 
-def _img_response(path: str, y0: float | None, y1: float | None, max_w: int | None) -> Response:
+def _img_response(path: str, y0: float | None, y1: float | None, max_w: int | None,
+                  x0: float | None = None, x1: float | None = None) -> Response:
     p = Path(path)
     if not p.is_file():
         return Response(_placeholder(f"Page image not found: {p.name}"), status_code=404, media_type="image/png")
@@ -1151,6 +1182,8 @@ def _img_response(path: str, y0: float | None, y1: float | None, max_w: int | No
         im = im.convert("RGB") if im.mode not in ("RGB", "L") else im.copy()
     if y0 is not None and y1 is not None and 0 <= y0 < y1 <= 1:
         im = im.crop((0, int(y0 * im.height), im.width, max(int(y0 * im.height) + 1, int(y1 * im.height))))
+    if x0 is not None and x1 is not None and 0 <= x0 < x1 <= 1:
+        im = im.crop((int(x0 * im.width), 0, max(int(x0 * im.width) + 1, int(x1 * im.width)), im.height))
     return Response(_png(im, max_w), media_type="image/png", headers={"Cache-Control": "no-cache"})
 
 
@@ -1186,7 +1219,7 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
         if isinstance(n, (int, float)) else ""
     env.globals.update(STATUS_ICON=STATUS_ICON, STATUS_LABEL=STATUS_LABEL, FLAG_LABEL=FLAG_LABEL,
                        FLAGS=UI_FLAGS, choice_option=choice_option, matched_answer=matched_answer,
-                       typo_target=typo_target, typo_diff=typo_diff, how_label=how_label, xstyle=xstyle,
+                       typo_target=typo_target, typo_diff=typo_diff, how_label=how_label, xstyle=xstyle, focus_view=focus_view,
                        short_date=short_date, plural=plural, points_kind=points_kind,
                        sync_button=sync_button, pending_steps=pending_steps,
                        asset_v=int(max(f.stat().st_mtime for f in (HERE / "static").iterdir())))
@@ -1842,7 +1875,8 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
         return _img_response(pages[page_no].path, y0, y1, w)
 
     @app.get("/img/answer/{aid}")
-    def img_answer(aid: int, full: int = 0, w: int | None = 1600):
+    def img_answer(aid: int, full: int = 0, w: int | None = 1600,
+                   x0: float | None = None, x1: float | None = None):
         with session() as s:
             a = s.get(Answer, aid)
             if a is None:
@@ -1853,7 +1887,8 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
                             media_type="image/png")
         pg = pages[a.page] if 0 <= a.page < len(pages) else pages[0]
         b = None if full else crop_bounds(a)
-        return _img_response(pg.path, b[0] if b else None, b[1] if b else None, w)
+        return _img_response(pg.path, b[0] if b else None, b[1] if b else None, w,
+                             x0 if b else None, x1 if b else None)
 
     # ---------------------------------------------------------- answer actions
 
