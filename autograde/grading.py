@@ -148,6 +148,9 @@ class _Analysis:
 
 
 def _word_match(q: QuestionSpec, text: str) -> str | None:
+    if q.exact:  # whitespace collapsed, nothing else
+        norm = normalize_text(text, q.case_sensitive)
+        return next((a for a in q.answers if normalize_text(a, q.case_sensitive) == norm), None)
     spaced, compact = word_forms(text, q.case_sensitive)
     num = _plain_number(text)
     for a in q.answers:
@@ -237,9 +240,9 @@ def _analyze(q: QuestionSpec, text: str, near_miss_distance: int) -> _Analysis:
     # (course policy). The budget grows with the answer's length so a short answer
     # cannot turn into a different word: "late" vs "fate" is not a typo.
     has_digit = any(c.isdigit() for c in text + (closest or ""))
-    if closest is not None and not has_digit and d <= typo_budget(closest):
+    if closest is not None and not has_digit and not q.exact and d <= typo_budget(closest):
         return _Analysis(spaced, compact, True, closest, ["typo"])
-    if q.case_sensitive:
+    if q.case_sensitive and not q.exact:
         # differs only in case from a case-sensitive key ("spd" for "SPD")
         ci = _word_match(q.model_copy(update={"case_sensitive": False}), text)
         if ci is not None:

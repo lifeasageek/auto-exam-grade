@@ -15,7 +15,7 @@ PDF -> session, first rule that applies:
 2. "filename"  a date in the file name that matches a session (YYYY-MM-DD, YYYY_MM_DD,
                YYYYMMDD, YYMMDD; MM-DD / MMDD only when exactly one session has that
                month and day), or the session name itself ("TBA.pdf", "TBA-2.pdf")
-3. "only"      the course has a single session (e.g. one final exam): every PDF is its
+3. "only"      the course has a single session (e.g. one final exam): every readable PDF is its
 4. "detected"  a stored detection result for the file's sha256 that was clearly ahead
 5. otherwise unassigned ("none"), with detection's suggestion if there is one
 
@@ -392,7 +392,7 @@ def _map(s: Session, c: _Course, files: list[PdfFile]) -> None:
         if sess:
             f.session, f.how = sess, "filename"
             continue
-        if len(names) == 1:
+        if len(names) == 1 and f.pages > 0:
             f.session, f.how = names[0], "only"
             continue
         d = dets.get(f.sha256)
@@ -471,6 +471,11 @@ def _student_map(s: Session, exam_id: str) -> dict[str, str]:
     return _roster_map(rows)
 
 
+def _settings(spec: ExamSpec) -> tuple[str, int]:
+    """The session settings of answer-key.md that are not questions."""
+    return spec.title, spec.pages_per_student
+
+
 def _session_state(s: Session, c: _Course, sess: str, spec: ExamSpec, files: list[PdfFile]) -> SessionState:
     exam_id = exam_id_for(c.course_id, sess)
     exam = s.get(dbm.Exam, exam_id)
@@ -489,7 +494,8 @@ def _session_state(s: Session, c: _Course, sess: str, spec: ExamSpec, files: lis
     if src is not None and src.key_json:
         try:
             base = ExamSpec.model_validate_json(src.key_json)
-            st.key_changed = _qdump(base.questions) != _qdump(spec.questions)
+            st.key_changed = (_qdump(base.questions) != _qdump(spec.questions)
+                              or _settings(base) != _settings(spec))
         except ValueError:
             st.key_changed = True
     try:
@@ -974,6 +980,21 @@ def _sync_session(engine, db_path: str | Path, c: _Course, sess: str, mapped: li
                         n, ch = regrade_exam(s, exam, note=f"regrade after {ANSWER_KEY_NAME} change")
                         r["stats"].update(regraded=n, regrade_changed=ch)
                         act(s, "regraded", f"{ch} of {n} answers changed")
+            if _settings(base) != _settings(file_spec):
+                old_title, old_pps = _settings(exam.spec)
+                exam.title = file_spec.title
+                exam.spec_json = exam.spec.model_copy(update={
+                    "title": file_spec.title,
+                    "pages_per_student": file_spec.pages_per_student}).model_dump_json()
+                src.key_json = file_spec.model_dump_json()
+                s.add(exam)
+                note = []
+                if old_title != file_spec.title:
+                    note.append(f"title {old_title!r} -> {file_spec.title!r}")
+                if old_pps != file_spec.pages_per_student:
+                    note.append(f"pages per student {old_pps} -> {file_spec.pages_per_student} "
+                                "(re-read the PDF to group its pages again)")
+                act(s, "key_settings", f"{ANSWER_KEY_NAME} settings changed: " + "; ".join(note or ["none"]))
         s.add(src)
         s.commit()
 

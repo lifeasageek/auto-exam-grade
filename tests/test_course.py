@@ -194,9 +194,28 @@ def test_plain_labels_keep_numbering_and_defaults():
 
 
 def test_duplicate_printed_label_is_an_error():
-    with pytest.raises(ValueError, match="appears twice"):
+    with pytest.raises(ValueError, match="the same once dots are ignored"):
         parse_answer_key("## f\n**Q1.1.** x\n**Answer:** **a**\n\n**Q1.1.** y\n**Answer:** **b**\n", "c")
 
+
+def test_printed_labels_that_differ_only_by_dots_are_an_error():
+    with pytest.raises(ValueError, match="Q1.1 and Q11.0|Q1.1 and Q11"):
+        parse_answer_key("## f\n**Q1.1.** x\n**Answer:** **a**\n\n**Q11.** y\n**Answer:** **b**\n", "c")
+
+
+def test_points_on_the_line_after_the_label():
+    q = parse_answer_key("## f\n**Q1.1.**\n(2 pts) a?\n\n**Answer:** **a**\n", "c")["f"].questions[0]
+    assert q.points == 2.0 and q.prompt == "a?"
+
+
+def test_setting_after_a_question_is_an_error():
+    with pytest.raises(ValueError, match="must come before the first question"):
+        parse_answer_key("## s\n**Q1.** x\n**Answer:** **a**\n\nTitle: late\n", "c")
+
+
+def test_exact_marker():
+    q = parse_answer_key("## f\n**Q1.** x\n**Answer:** **flag.txt** — accept: `flag.txt` (exact)\n", "c")["f"].questions[0]
+    assert q.exact and q.case_sensitive and q.answers == ["flag.txt"]
 
 # ---------------------------------------------------------------- roster
 

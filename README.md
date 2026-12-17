@@ -39,6 +39,9 @@ input-data/<course>/            e.g. input-data/2026-software-security/
   question sets its points (default 1). After `## <session>`, the lines
   `Title: Final exam` and `Pages per student: 2` set the exam title and the pages of
   one student's sheet. A course with a single session (e.g. `## final`) takes every PDF.
+  A sheet of several pages is read page by page, and the pages are grouped by the
+  student named on each, so scanned pages may come in any order. `(exact)` after an
+  accept list turns off typo and case tolerance for that question.
 - `student-list.md`: `<student id><TAB><name>` per line; IDs may be masked (`202####180`).
 
 Each session becomes one exam, `<course>-<session>`. A PDF is matched to its session by,

@@ -28,6 +28,9 @@ Session settings, on their own line after ``## session`` and before its first
 question: ``Title: Final exam`` (the exam title; default "Paper quiz <session>")
 and ``Pages per student: 2`` (pages of one student's sheet in the scan; default 1).
 
+``(exact)`` after the accept list: the answer must match an accepted one exactly
+(case included, no typo allowance); a near miss goes to review.
+
 Case sensitivity: a question is case-insensitive by default. It is marked
 ``case_sensitive=True`` only when its answer line has no "(any case ...)"
 marker AND at least one accepted answer contains an uppercase letter (an
@@ -66,6 +69,7 @@ _CANONICAL_RE = re.compile(r"^\*\*(.+?)\*\*(.*)$")
 _ACCEPT_RE = re.compile(r"accept\s*:(.*)$", re.IGNORECASE)
 _BACKTICK_RE = re.compile(r"`([^`]*)`")
 _ANY_CASE_RE = re.compile(r"\(\s*any case\b[^)]*\)", re.IGNORECASE)
+_EXACT_RE = re.compile(r"\(\s*exact\s*\)", re.IGNORECASE)
 _BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 _OPTION_SPLIT_RE = re.compile(f"[{_CIRCLED}][^{_CIRCLED}]*")
 
@@ -133,9 +137,10 @@ def _build_question(
     prompt_lines: list[str] = []
     options: list[str] = []
     points = 1.0
-    if lines and (pm := _POINTS_RE.match(lines[0].strip())):
+    first = next((k for k, ln in enumerate(lines) if ln.strip()), None)
+    if first is not None and (pm := _POINTS_RE.match(lines[first].strip())):
         points = float(pm.group(1))
-        lines = [lines[0].strip()[pm.end():], *lines[1:]]
+        lines = [*lines[:first], lines[first].strip()[pm.end():], *lines[first + 1:]]
     for line in lines:
         stem, opts = _split_options(line)
         if opts:
@@ -146,13 +151,15 @@ def _build_question(
             prompt_lines.append(line.rstrip())
     prompt = re.sub(r"\n{3,}", "\n\n", "\n".join(prompt_lines)).strip()
     answers, choice, any_case = _parse_answer(answer_text, where)
-    case_sensitive = (not choice) and (not any_case) and any(a != a.lower() for a in answers)
+    exact = not choice and bool(_EXACT_RE.search(answer_text))
+    case_sensitive = (not choice) and (not any_case) and (exact or any(a != a.lower() for a in answers))
     return QuestionSpec(
         id=qid,
         type="choice" if choice else "word",
         points=points,
         answers=answers,
         case_sensitive=case_sensitive,
+        exact=exact,
         prompt=prompt or None,
         options=options,
         paper=paper,
@@ -210,8 +217,11 @@ def parse_answer_key(text: str, course: str) -> dict[str, ExamSpec]:
             if answer_text is not None:
                 raise ValueError(f"line {lineno}: question {q_label} has two **Answer:** lines")
             answer_text = m.group(1)
-        elif q_label is None and session is not None and not sessions[session] and (
+        elif q_label is None and session is not None and (
                 m := _TITLE_RE.match(line) or _PAGES_RE.match(line)):
+            if sessions[session]:
+                raise ValueError(f"line {lineno}: {line.split(':')[0]!r} must come before the "
+                                 f"first question of session {session}")
             if m.re is _TITLE_RE:
                 titles[session] = m.group(1)
             else:
@@ -229,12 +239,15 @@ def parse_answer_key(text: str, course: str) -> dict[str, ExamSpec]:
 
     for s, qs in sessions.items():
         if any("." in (q.source_label or "") for q in qs):
-            seen: set[str] = set()
+            seen: dict[str, str] = {}
             for q in qs:
                 qid = (q.source_label or "")[1:]  # "Q7.1.a.A" -> "7.1.a.A"
-                if qid.lower() in seen:
-                    raise ValueError(f"session {s}: question label Q{qid} appears twice")
-                seen.add(qid.lower())
+                # the reader maps labels with dots, dashes and case ignored ("1.1" ~ "11")
+                key = re.sub(r"[\s.):\]\-_,]+", "", qid.lower())
+                if key in seen:
+                    raise ValueError(f"session {s}: question labels Q{seen[key]} and Q{qid} are "
+                                     "the same once dots are ignored")
+                seen[key] = qid
                 q.id = qid
 
     return {

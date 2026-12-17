@@ -30,6 +30,7 @@ class QuestionSpec(BaseModel):
     answers: list[str]  # accepted answers; the first is the canonical one
     tolerance: float = 0.0  # absolute tolerance for type == "number"
     case_sensitive: bool = False
+    exact: bool = False  # word: no typo allowance (a near miss goes to review); key "(exact)"
     prompt: str | None = None  # optional question text, for the dashboard only
     options: list[str] = Field(default_factory=list)  # choice options text, e.g. ["① ...", "② ..."]
     paper: str | None = None  # source paper/section title, e.g. "Branch Privilege Injection (USENIX Security 2025)"

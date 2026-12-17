@@ -454,13 +454,34 @@ def _pct(num: float, den: float) -> float | None:
     return 100.0 * num / den if den > EPS else None
 
 
-def course_gradebook(s: Session, sessions: list[Any]) -> dict[str, Any]:
+def course_roster(folder: Path) -> list[tuple[str, str]]:
+    """(student_id, name) of the course folder's student-list.md in list order, first
+    occurrence of an ID wins; [] when the file is missing or unreadable."""
+    try:
+        from autograde.course import STUDENT_LIST_NAME, parse_student_list
+        path = next((p for p in folder.iterdir() if p.is_file() and p.name.lower() == STUDENT_LIST_NAME), None)
+        if path is None:
+            return []
+        entries = parse_student_list(path.read_text(encoding="utf-8"))
+    except (ImportError, OSError, UnicodeDecodeError, ValueError):
+        return []
+    out: dict[str, str] = {}
+    for e in entries:
+        out.setdefault(e.student_id, e.name)
+    return list(out.items())
+
+
+def course_gradebook(s: Session, sessions: list[Any], course_list: list[tuple[str, str]] | None = None
+                     ) -> dict[str, Any]:
     """One row per student, one column per graded date of a course.
 
     `sessions` are the course's SessionStates in answer-key order; graded ones become
-    columns. Rows: the students on the last graded date's list (in list order), then
-    anyone else with a sheet on some date. Everything is loaded with a handful of
-    queries over all the course's exams (no per-exam or per-cell queries).
+    columns. `course_list` is the course folder's student-list.md as (student_id, name)
+    (course_roster). Rows: the students of course_list in list order, then those on the
+    last graded date's list (in list order), then anyone else with a sheet on some date;
+    with no graded date, just course_list. "off list" is "not on the current list":
+    course_list when there is one, else the last graded date's list. Everything is loaded
+    with a handful of queries over all the course's exams (no per-exam or per-cell queries).
 
     A cell is "sheet" (points of the student's first sheet; checks = open answers plus
     student-match problems, as in the students workspace), "missing" (on that date's
@@ -483,9 +504,12 @@ def course_gradebook(s: Session, sessions: list[Any]) -> dict[str, Any]:
                      "kind": (e.kind or getattr(x, "kind", "") or "").capitalize(),
                      "title": e.title, "max": mx, "i": len(cols)})
     ids = [c["exam_id"] for c in cols]
-    empty = {"cols": cols, "rows": [], "unmatched": [], "stats": {}, "n_open": 0, "n_missing": 0}
-    if not ids:
-        return empty
+    course_list = course_list or []
+    if not ids:  # nothing graded: the student list alone
+        rows = [{"i": i, "sid": sid, "name": name, "off_list": False, "cells": [], "total": 0.0, "max_all": 0.0,
+                 "max_taken": 0.0, "taken": 0, "avg_taken": None, "pct_all": None, "missing": 0, "checks": 0}
+                for i, (sid, name) in enumerate(course_list)]
+        return {"cols": cols, "rows": rows, "unmatched": [], "stats": {}, "n_open": 0, "n_missing": 0}
 
     roster: dict[str, dict[str, str]] = {eid: {} for eid in ids}
     for eid, sid, name in s.exec(select(Student.exam_id, Student.student_id, Student.name)
@@ -533,13 +557,14 @@ def course_gradebook(s: Session, sessions: list[Any]) -> dict[str, Any]:
             out |= {f for f in MATCH_FLAGS if f in (m.get("flags") or [])}
         return out
 
-    last = roster[ids[-1]]
-    order = list(last)
+    current = dict(course_list) or roster[ids[-1]]  # the list "off list" is measured against
+    order = list(dict.fromkeys([sid for sid, _ in course_list] + list(roster[ids[-1]])))
     seen = set(order)
     extra = sorted({sid for (_, sid) in by_student} - seen)
     names: dict[str, str] = {}
     for eid in ids:  # the latest list a student is on gives the name
         names.update(roster[eid])
+    names.update(course_list)
 
     rows = []
     for i, sid in enumerate(order + extra):
@@ -567,7 +592,7 @@ def course_gradebook(s: Session, sessions: list[Any]) -> dict[str, Any]:
                 missing += 1
             else:
                 cells.append({"state": "na", "exam_id": eid, "max": c["max"]})
-        rows.append({"i": i, "sid": sid, "name": names.get(sid, "?"), "off_list": sid not in last,
+        rows.append({"i": i, "sid": sid, "name": names.get(sid, "?"), "off_list": sid not in current,
                      "cells": cells, "total": total, "max_all": max_all, "max_taken": max_taken,
                      "taken": taken, "avg_taken": _pct(total, max_taken) if taken else None,
                      "pct_all": _pct(total, max_all), "missing": missing, "checks": checks})
@@ -601,8 +626,8 @@ def gradebook_csv(gb: dict[str, Any]) -> bytes:
     for r in gb["rows"]:
         w.writerow([r["sid"], r["name"]]
                    + [fmt_pts(x["points"]) if x["state"] == "sheet" else "" for x in r["cells"]]
-                   + [fmt_pts(r["total"]), fmt_pts(r["max_all"]), pct(r["avg_taken"]), pct(r["pct_all"]),
-                      r["missing"], r["checks"]])
+                   + ([fmt_pts(r["total"]), fmt_pts(r["max_all"]), pct(r["avg_taken"]), pct(r["pct_all"]),
+                       r["missing"], r["checks"]] if gb["cols"] else ["", "", "", "", "", ""]))
     return ("﻿" + buf.getvalue()).encode("utf-8")
 
 
@@ -1252,7 +1277,7 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
                 ctx.update(cs=cs, summary=course_summary(cs), session_names=[x.session for x in cs.sessions])
                 with session() as s:
                     if ctab == "students":
-                        ctx["gb"] = course_gradebook(s, cs.sessions)
+                        ctx["gb"] = course_gradebook(s, cs.sessions, course_roster(p))
                     elif ctab == "answers":
                         ctx["ab"] = course_answerbook(s, cs.sessions, date)
                     try:  # problem pages are listed on every tab
@@ -1443,7 +1468,7 @@ def create_app(db_path: str | Path, input_root: str | Path | None = None) -> Fas
         """The gradebook as CSV: one row per student, points per graded date, totals."""
         cs = course_state(course_id)
         with session() as s:
-            gb = course_gradebook(s, cs.sessions)
+            gb = course_gradebook(s, cs.sessions, course_roster(course_path(course_id)))
         fname = re.sub(r"[^A-Za-z0-9._-]+", "_", course_id) + "_gradebook.csv"
         return Response(gradebook_csv(gb), media_type="text/csv; charset=utf-8",
                         headers={"Content-Disposition": f'attachment; filename="{fname}"'})

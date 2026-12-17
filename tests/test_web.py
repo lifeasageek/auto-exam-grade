@@ -1407,6 +1407,63 @@ def test_course_gradebook_empty_and_single_pass(course, monkeypatch):
     assert n["q"] <= 6, n
 
 
+NEW_SID, NEW_NAME = "2026-99999", "신입생"
+
+
+def _write_course_list(fake, entries):
+    text = "# 수강생\n\n" + "".join(f"{sid}\t{name}\n" for sid, name in entries)
+    (fake.root / COURSE / "student-list.md").write_text(text, encoding="utf-8")
+
+
+def test_course_gradebook_lists_student_list_when_nothing_graded(course):
+    """No graded date, no PDF: the Students tab still lists student-list.md (name, ID, search)."""
+    client, engine, fake = course
+    for x in fake.state.sessions:
+        x.graded = False
+    entries = list(reversed(demo.ROSTER[:5])) + [(NEW_SID, NEW_NAME), demo.ROSTER[0]]  # a repeated ID once
+    _write_course_list(fake, entries)
+    html = client.get(f"/course/{COURSE}/students").text
+    assert "No date of this class is graded yet" not in html and 'id="gradebook"' in html
+    assert "Nothing graded yet" in html and 'id="gb-search"' in html and 'id="gb-count"' in html
+    assert f'href="/course/{COURSE}/export.csv"' in html
+    head = html.split('class="gb-head"')[1].split("</tr>")[0]
+    assert 'data-gb-sort="name"' in head and 'data-gb-sort="ident"' in head
+    assert "data-gb-num" not in head and 'class="gb-stats"' not in html and "data-gb-show" not in html
+    body = html.split("<tbody>")[1].split("</tbody>")[0]
+    sids = [x.split('"')[0] for x in body.split('data-sid="')[1:]]
+    assert sids == [sid for sid, _ in entries[:-1]]
+    row = _gb_row(html, NEW_SID)
+    assert NEW_NAME in row and f'data-search="{NEW_NAME} {NEW_SID}"' in html and 'data-i="5"' in html
+    assert "off list" not in body and "gb-cell" not in body
+    j = client.get(f"/course/{COURSE}/body?tab=students").json()
+    assert 'id="gradebook"' in j["html"] and NEW_SID in j["html"]
+    rows = list(csv.reader(io.StringIO(client.get(f"/course/{COURSE}/export.csv").content.decode("utf-8-sig"))))
+    assert rows[0][:2] == ["student_id", "name"] and len(rows[0]) == 8
+    assert [r[:2] for r in rows[1:]] == [list(e) for e in entries[:-1]]
+    assert all(r[2:] == [""] * 6 for r in rows[1:])
+
+
+def test_course_gradebook_student_list_with_graded_dates(gradebook):
+    """Graded dates: student-list.md comes first; a student on no graded date's list still has
+    a row ("na" cells, nothing missing), and "off list" means not on student-list.md."""
+    client, engine, fake, um_id = gradebook
+    R = demo.ROSTER
+    entries = [(NEW_SID, NEW_NAME)] + [x for x in R if x[0] != R[1][0]]
+    _write_course_list(fake, entries)
+    html = client.get(f"/course/{COURSE}/students").text
+    body = html.split("<tbody>")[1].split("</tbody>")[0]
+    sids = [x.split('"')[0] for x in body.split('data-sid="')[1:]]
+    assert sids == [sid for sid, _ in entries] + [R[1][0]]  # then the last date's list
+    new = _gb_row(html, NEW_SID)
+    assert NEW_NAME in new and new.count("gb-cell gb-na\"") == 2 and 'data-k="missing" data-v="0"' in new
+    assert "off list" not in new and 'data-k="total" data-v=""' in new
+    assert "off list" in _gb_row(html, R[1][0]) and "<b>3</b>" in _gb_cell(_gb_row(html, R[1][0]), "d1")
+    assert "off list" not in _gb_row(html, R[10][0])  # on student-list.md, though not on the last date's list
+    by = {x[0]: x for x in csv.reader(io.StringIO(
+        client.get(f"/course/{COURSE}/export.csv").content.decode("utf-8-sig")))}
+    assert by[NEW_SID][1:] == [NEW_NAME, "", "", "0", "0", "", "", "0", "0"]
+
+
 # ---------------------------------------------------------------- course PDF pages tab
 
 @pytest.fixture()

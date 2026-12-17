@@ -181,6 +181,13 @@ def test_word_key_with_leading_zero_is_text():
     assert not grade_text(q, "1").auto_correct
     assert grade_text(QuestionSpec(id="2", type="word", answers=["20000"]), "20,000").auto_correct
 
+def test_exact_word_has_no_typo_or_separator_allowance():
+    q = QuestionSpec(id="1", type="word", answers=["flag.txt"], case_sensitive=True, exact=True)
+    assert grade_text(q, "flag.txt").auto_correct and grade_text(q, " flag.txt ").auto_correct
+    for wrong in ("./flag.txt", "/flag.txt", "FLAG.TXT", "flag_txt", "flag.tx"):
+        assert not grade_text(q, wrong).auto_correct, wrong
+    assert grade_text(q, "flag.tx").status == "review"
+
 def test_number_unparseable_and_multiple():
     assert grade_text(N("5"), "five-ish").flags == ["unparseable"]
     g = grade_text(N("5"), "5 or 6")

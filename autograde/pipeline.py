@@ -25,6 +25,7 @@ from sqlmodel import Session, select
 
 from . import db as dbm
 from .grading import grade_sheet, grade_text
+from .grouping import group_pages
 from .ingest import ingest_pdf
 from .matching import match_students
 from .models import (AnswerReading, ExamSpec, GradeResult, MatchResult, QuestionSpec, RosterEntry,
@@ -72,14 +73,21 @@ def _run_dir(work_dir: str | Path, exam_id: str) -> Path:
 
 
 def _ingest_and_read(spec: ExamSpec, pdf: str | Path, readers: list[str], work_dir: str | Path,
-                     progress: Progress | None) -> tuple[list[SheetImages], list[list[SheetReading]]]:
+                     progress: Progress | None, roster: list[RosterEntry] | None = None
+                     ) -> tuple[list[SheetImages], list[list[SheetReading]]]:
     """Render the PDF into a fresh folder and read every sheet with every reader.
+
+    A sheet of several pages (spec.pages_per_student > 1) is not paired by scan order:
+    every page is read on its own and the pages are grouped into students' sheets by the
+    student each names and the questions on it (grouping.group_pages), so pages may come
+    in any order.
 
     Returns (sheets, sheet_readings) with sheet_readings[i] = every reader's reading of sheet i."""
     reader_objs = [build_reader(r) for r in readers]  # a bad reader spec fails before ingest
     work = _run_dir(work_dir, spec.id)
     log.info("ingest %s -> %s", pdf, work)
-    sheets = ingest_pdf(pdf, work, pages_per_student=spec.pages_per_student,
+    by_page = spec.pages_per_student > 1
+    sheets = ingest_pdf(pdf, work, pages_per_student=1 if by_page else spec.pages_per_student,
                         on_page=lambda d, t: _report(progress, "ingest", d, t))
 
     total = len(sheets) * len(reader_objs)
@@ -95,7 +103,10 @@ def _ingest_and_read(spec: ExamSpec, pdf: str | Path, readers: list[str], work_d
     for r in reader_objs:
         log.info("reading %d sheets with %s", len(sheets), r.name)
         per_reader.append(read_batch(r, sheets, spec, on_done=sheet_done))
-    return sheets, [[pr[i] for pr in per_reader] for i in range(len(sheets))]
+    readings = [[pr[i] for pr in per_reader] for i in range(len(sheets))]
+    if by_page:
+        return group_pages(sheets, readings, roster or [], spec)
+    return sheets, readings
 
 
 def _add_sheet(s: Session, spec: ExamSpec, exam_id: str, sheet: SheetImages,
@@ -161,7 +172,7 @@ def run(*, db_path: str | Path, spec: ExamSpec, roster: list[RosterEntry], pdf: 
             raise ExamExists(f"exam {spec.id!r} already in {db_path}; pass replace=True to discard it")
     # The old exam (if replacing) is deleted only after reading succeeded, in the
     # same transaction that inserts the new results, so a failed run loses nothing.
-    sheets, sheet_readings = _ingest_and_read(spec, pdf, readers, work_dir, progress)
+    sheets, sheet_readings = _ingest_and_read(spec, pdf, readers, work_dir, progress, roster)
     matches = match_students(sheet_readings, roster)
 
     stats = {"sheets": len(sheets), "matched": 0, "review": 0}
@@ -378,12 +389,14 @@ def rerun(*, db_path: str | Path, exam_id: str, readers: list[str], work_dir: st
             raise LookupError(f"exam {exam_id!r} not in {db_path}")
         spec = exam.spec
         old_pdf = exam.pdf_path
+        roster0 = [RosterEntry(student_id=st.student_id, name=st.name) for st in
+                   s.exec(select(dbm.Student).where(dbm.Student.exam_id == exam_id))]
     pdf_path = Path(pdf) if pdf is not None else (Path(old_pdf) if old_pdf else None)
     if pdf_path is None or not pdf_path.is_file():
         raise FileNotFoundError(errno.ENOENT, f"PDF for exam {exam_id!r} not found",
                                 str(pdf_path) if pdf_path else "(no PDF recorded)")
 
-    sheets, sheet_readings = _ingest_and_read(spec, pdf_path, readers, work_dir, progress)
+    sheets, sheet_readings = _ingest_and_read(spec, pdf_path, readers, work_dir, progress, roster0)
 
     n = len(sheets)
     _report(progress, "save", 0, n)

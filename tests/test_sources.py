@@ -256,6 +256,15 @@ def test_single_session_course_takes_every_pdf(env):
     assert st.errors == [] and st.unassigned == []
     assert [(p.name, p.how) for p in st.sessions[0].pdfs] == [("SCAN0000.PDF", "only")]
 
+def test_single_session_course_skips_unreadable_pdf(env):
+    (env["course"] / "answer-key.md").write_text(
+        "## final\n\n**Q1.1.** x\n\n**Answer:** **a** — accept: `a`\n", encoding="utf-8")
+    write_pdf(env["pdf"] / "scan.pdf", 2, "x")
+    (env["pdf"] / "broken.pdf").write_bytes(b"%PDF-1.4 garbage")
+    st = state(env)
+    assert [p.name for p in st.sessions[0].pdfs] == ["scan.pdf"]
+    assert [p.name for p in st.unassigned] == ["broken.pdf"]
+
 def test_assignment_beats_filename(env):
     write_pdf(env["pdf"] / "2031-03-04.pdf", 3, "a")
     assign_pdf(env["db"], env["root"], COURSE, "2031-03-04.pdf", B)
@@ -637,6 +646,19 @@ def test_file_key_change_alone_is_not_edited_here(env):
     st = state(env, A)
     assert (st.key_changed, st.key_edited) == (True, False)
 
+
+def test_key_settings_change_updates_the_exam(env):
+    write_pdf(env["pdf"] / "2031-03-04.pdf", 3, "a")
+    do_sync(env, sessions=[A])
+    edit_key(env, "## 2031-03-04\n", "## 2031-03-04\n\nTitle: Quiz one\nPages per student: 2\n")
+    assert state(env, A).key_changed
+    rep = do_sync(env, sessions=[A])
+    assert "key_settings" in rep["sessions"][A]["actions"]
+    with db(env) as s:
+        exam = s.get(dbm.Exam, EXAM_A)
+        assert exam.title == "Quiz one" and exam.spec.pages_per_student == 2
+        assert [q.answers for q in exam.spec.questions][0] == ["widgets", "widget"]
+    assert not state(env, A).key_changed
 
 # ---------------------------------------------------------------- uploads, errors
 
