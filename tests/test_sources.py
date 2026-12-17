@@ -248,6 +248,14 @@ def test_course_state_maps_by_filename(env):
         assert len(rows) == 2
 
 
+def test_single_session_course_takes_every_pdf(env):
+    (env["course"] / "answer-key.md").write_text(
+        "## final\n\n**Q1.1.** x\n\n**Answer:** **a** — accept: `a`\n", encoding="utf-8")
+    write_pdf(env["pdf"] / "SCAN0000.PDF", 2, "x")
+    st = state(env)
+    assert st.errors == [] and st.unassigned == []
+    assert [(p.name, p.how) for p in st.sessions[0].pdfs] == [("SCAN0000.PDF", "only")]
+
 def test_assignment_beats_filename(env):
     write_pdf(env["pdf"] / "2031-03-04.pdf", 3, "a")
     assign_pdf(env["db"], env["root"], COURSE, "2031-03-04.pdf", B)

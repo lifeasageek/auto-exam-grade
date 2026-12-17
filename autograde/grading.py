@@ -154,7 +154,8 @@ def _word_match(q: QuestionSpec, text: str) -> str | None:
         a_sp, a_cp = word_forms(a, q.case_sensitive)
         if spaced == a_sp or compact == a_cp:
             return a
-        if num is not None:
+        # a key written with a leading zero ("01", printed output) is compared as text
+        if num is not None and not re.match(r"^\s*[-+]?0\d", a):
             a_num = _plain_number(a)
             if a_num is not None and _num_eq(num, a_num, q.tolerance):
                 return a

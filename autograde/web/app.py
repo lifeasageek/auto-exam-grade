@@ -860,6 +860,8 @@ def how_label(pdf: Any) -> str:
         return "from file name"
     if how == "assigned":
         return "set by hand"
+    if how == "only":
+        return "only exam"
     if how == "detected":
         sc = getattr(pdf, "score", None)
         return f"detected {round(sc * 100)}%" if isinstance(sc, (int, float)) else "detected"

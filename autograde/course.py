@@ -17,6 +17,17 @@ Each session becomes one ExamSpec whose questions are numbered 1..n in file
 order across all papers of the session (paper A Q1, paper A Q2, paper B Q1 ->
 "1", "2", "3"), because that is how students number their answers.
 
+Printed answer sheets: when any question of a session has a dotted label
+(``**Q7.1.a.A.**``), every question of that session keeps its label as its id
+("7.1.a.A", "16.A0"), so the reader can match the labels printed next to the
+blanks. Labels must then be unique within the session.
+
+Points: a question is worth 1 point unless its text starts with ``(2 pts)``.
+
+Session settings, on their own line after ``## session`` and before its first
+question: ``Title: Final exam`` (the exam title; default "Paper quiz <session>")
+and ``Pages per student: 2`` (pages of one student's sheet in the scan; default 1).
+
 Case sensitivity: a question is case-insensitive by default. It is marked
 ``case_sensitive=True`` only when its answer line has no "(any case ...)"
 marker AND at least one accepted answer contains an uppercase letter (an
@@ -44,7 +55,12 @@ _CIRCLED_TO_DIGIT = {ch: str(i + 1) for i, ch in enumerate(_CIRCLED)}
 
 _SESSION_RE = re.compile(r"^##\s+(.+?)\s*#*\s*$")
 _PAPER_RE = re.compile(r"^###\s+(.+?)\s*#*\s*$")
-_QUESTION_RE = re.compile(r"^\*\*\s*(Q\s*\d+[a-z]?)\s*\.?\s*\*\*\s*(.*)$", re.IGNORECASE)
+# "Q1", "Q3a", or a dotted printed-sheet label such as "Q7.1.a.A" / "Q16.A0"
+_QUESTION_RE = re.compile(
+    r"^\*\*\s*(Q\s*\d+[a-z]?(?:\.[0-9A-Za-z]+)*?)\s*\.?\s*\*\*\s*(.*)$", re.IGNORECASE)
+_POINTS_RE = re.compile(r"^\(\s*(\d+(?:\.\d+)?)\s*(?:pts?|points?)\s*\)\s*", re.IGNORECASE)
+_TITLE_RE = re.compile(r"^title\s*:\s*(.+?)\s*$", re.IGNORECASE)
+_PAGES_RE = re.compile(r"^pages\s+per\s+student\s*:\s*(\d+)\s*$", re.IGNORECASE)
 _ANSWER_RE = re.compile(r"^\*\*\s*Answer\s*:?\s*\*\*\s*(.*)$", re.IGNORECASE)
 _CANONICAL_RE = re.compile(r"^\*\*(.+?)\*\*(.*)$")
 _ACCEPT_RE = re.compile(r"accept\s*:(.*)$", re.IGNORECASE)
@@ -105,11 +121,21 @@ def _parse_answer(text: str, where: str) -> tuple[list[str], bool, bool]:
     return answers, choice, any_case
 
 
+def _source_label(label: str) -> str:
+    """"Q 1" -> "Q1", "q3a" -> "Q3A"; a dotted label keeps its case: "Q7.1.a.A"."""
+    label = re.sub(r"\s+", "", label)
+    return "Q" + label[1:] if "." in label else label.upper()
+
+
 def _build_question(
     qid: str, label: str, lines: list[str], answer_text: str, paper: str | None, where: str
 ) -> QuestionSpec:
     prompt_lines: list[str] = []
     options: list[str] = []
+    points = 1.0
+    if lines and (pm := _POINTS_RE.match(lines[0].strip())):
+        points = float(pm.group(1))
+        lines = [lines[0].strip()[pm.end():], *lines[1:]]
     for line in lines:
         stem, opts = _split_options(line)
         if opts:
@@ -124,13 +150,13 @@ def _build_question(
     return QuestionSpec(
         id=qid,
         type="choice" if choice else "word",
-        points=1.0,
+        points=points,
         answers=answers,
         case_sensitive=case_sensitive,
         prompt=prompt or None,
         options=options,
         paper=paper,
-        source_label=re.sub(r"\s+", "", label).upper(),
+        source_label=_source_label(label),
     )
 
 
@@ -140,6 +166,8 @@ def parse_answer_key(text: str, course: str) -> dict[str, ExamSpec]:
     ``course`` is used for ExamSpec ids: ``<course>-<session>``.
     """
     sessions: dict[str, list[QuestionSpec]] = {}
+    titles: dict[str, str] = {}
+    pages: dict[str, int] = {}
     session: str | None = None
     paper: str | None = None
     # question being collected: (label, body lines, start line number)
@@ -182,6 +210,14 @@ def parse_answer_key(text: str, course: str) -> dict[str, ExamSpec]:
             if answer_text is not None:
                 raise ValueError(f"line {lineno}: question {q_label} has two **Answer:** lines")
             answer_text = m.group(1)
+        elif q_label is None and session is not None and not sessions[session] and (
+                m := _TITLE_RE.match(line) or _PAGES_RE.match(line)):
+            if m.re is _TITLE_RE:
+                titles[session] = m.group(1)
+            else:
+                pages[session] = int(m.group(1))
+                if pages[session] < 1:
+                    raise ValueError(f"line {lineno}: pages per student must be at least 1")
         elif q_label is not None:
             if answer_text is None:
                 q_lines.append(line)
@@ -191,12 +227,23 @@ def parse_answer_key(text: str, course: str) -> dict[str, ExamSpec]:
                 flush()
     flush()
 
+    for s, qs in sessions.items():
+        if any("." in (q.source_label or "") for q in qs):
+            seen: set[str] = set()
+            for q in qs:
+                qid = (q.source_label or "")[1:]  # "Q7.1.a.A" -> "7.1.a.A"
+                if qid.lower() in seen:
+                    raise ValueError(f"session {s}: question label Q{qid} appears twice")
+                seen.add(qid.lower())
+                q.id = qid
+
     return {
         s: ExamSpec(
             id=f"{course}-{s}",
-            title=f"Paper quiz {s}",
+            title=titles.get(s, f"Paper quiz {s}"),
             kind="quiz",
             session=s,
+            pages_per_student=pages.get(s, 1),
             questions=qs,
         )
         for s, qs in sessions.items()

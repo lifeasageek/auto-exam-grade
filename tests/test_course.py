@@ -156,6 +156,48 @@ def test_load_answer_key_uses_folder_name(tmp_path):
     assert list_sessions(folder / "answer-key.md") == ["2030-01-01", "TBA"]
 
 
+PRINTED = textwrap.dedent("""\
+    ## final
+
+    Title: Final exam
+    Pages per student: 2
+
+    ### 1. True or false (4 pts)
+
+    **Q1.1.** (2 pts) T or F: one.
+
+    **Answer:** **T** — accept: `T`, `True` (any case)
+
+    **Q7.1.a.A.** (1.5 pts) line A?
+
+    **Answer:** **1** — accept: `1`
+
+    **Q16.A0.** A0?
+
+    **Answer:** **0x48** — accept: `0x48`, `72`
+    """)
+
+
+def test_printed_sheet_labels_points_and_settings():
+    e = parse_answer_key(PRINTED, "c")["final"]
+    assert e.id == "c-final" and e.title == "Final exam" and e.pages_per_student == 2
+    assert [q.id for q in e.questions] == ["1.1", "7.1.a.A", "16.A0"]
+    assert [q.points for q in e.questions] == [2.0, 1.5, 1.0]
+    assert e.questions[0].prompt == "T or F: one."
+    assert e.questions[1].source_label == "Q7.1.a.A"
+
+
+def test_plain_labels_keep_numbering_and_defaults():
+    e = parse_answer_key(KEY, "c")["2030-01-01"]
+    assert e.title == "Paper quiz 2030-01-01" and e.pages_per_student == 1
+    assert all(q.points == 1.0 for q in e.questions)
+
+
+def test_duplicate_printed_label_is_an_error():
+    with pytest.raises(ValueError, match="appears twice"):
+        parse_answer_key("## f\n**Q1.1.** x\n**Answer:** **a**\n\n**Q1.1.** y\n**Answer:** **b**\n", "c")
+
+
 # ---------------------------------------------------------------- roster
 
 def test_student_list_formats():

@@ -15,8 +15,9 @@ PDF -> session, first rule that applies:
 2. "filename"  a date in the file name that matches a session (YYYY-MM-DD, YYYY_MM_DD,
                YYYYMMDD, YYMMDD; MM-DD / MMDD only when exactly one session has that
                month and day), or the session name itself ("TBA.pdf", "TBA-2.pdf")
-3. "detected"  a stored detection result for the file's sha256 that was clearly ahead
-4. otherwise unassigned ("none"), with detection's suggestion if there is one
+3. "only"      the course has a single session (e.g. one final exam): every PDF is its
+4. "detected"  a stored detection result for the file's sha256 that was clearly ahead
+5. otherwise unassigned ("none"), with detection's suggestion if there is one
 
 Detection reads only the first DETECT_SHEETS sheets with the first reader, using a
 synthetic spec (questions "1".."N", N = most questions of any session, type word), so the
@@ -85,7 +86,7 @@ class PdfFile:
     mtime: float
     pages: int  # -1: not a readable PDF
     session: str | None = None
-    how: str = "none"  # "filename" | "assigned" | "detected" | "none"
+    how: str = "none"  # "filename" | "assigned" | "only" | "detected" | "none"
     score: float | None = None  # detection confidence 0..1 when how == "detected"
     suggestion: str | None = None  # unassigned: detection's best guess that was not clear enough
     suggestion_score: float | None = None
@@ -390,6 +391,9 @@ def _map(s: Session, c: _Course, files: list[PdfFile]) -> None:
         sess = session_from_filename(f.name, names)
         if sess:
             f.session, f.how = sess, "filename"
+            continue
+        if len(names) == 1:
+            f.session, f.how = names[0], "only"
             continue
         d = dets.get(f.sha256)
         if d is not None and d.session in c.specs:

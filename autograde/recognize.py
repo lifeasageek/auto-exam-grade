@@ -62,8 +62,8 @@ matter to your job. Your transcription is graded later by someone else against a
 changes a student's grade. Report exactly what the student wrote.
 
 ## The sheets
-Students write on blank paper with no printed template. Each image is one page, already rotated to be \
-upright, though the rotation may be imperfect. A sheet may have several pages, labelled \
+Students write either on blank paper or on a printed answer sheet with a labelled blank for each \
+answer. Each image is one page, already rotated to be upright, though the rotation may be imperfect. A sheet may have several pages, labelled \
 "Page 0", "Page 1", and so on.
 - Near the top of the first page the student writes a student ID, usually like 2026-16180 (four digits, \
 a dash, five digits), and a name, usually Korean (e.g. 김민준), sometimes English. Either may be missing, \
@@ -72,6 +72,9 @@ partly illegible, or written in an unusual place.
 "Q 1", "#1.", "(1)", "문1", "3a", "3-a". The user message lists the question ids on this exam and their \
 types. Map each label to one of those ids (for example "Q 1" -> "1", "#3." -> "3"). If a label clearly \
 matches none of them, put the label as written in `question` and explain in `warnings`.
+- On a printed answer sheet the labels are printed, and an id joins the printed labels of a blank with \
+dots: the blank after "(7.1) (a) A:" is "7.1.a.A", the blank after "(2.2) (b)" is "2.2.b", the blank \
+after "S3" in row 4 is "4.S3". Report every printed blank in the list; an empty one is blank.
 - Other writing can appear anywhere: a date in a corner, a course name, doodles, notes to the grader. \
 Put it in `other_text`, not in an answer.
 

@@ -34,6 +34,11 @@ input-data/<course>/            e.g. input-data/2026-software-security/
 - `answer-key.md`: `## <date>` sessions, `### <paper>` sections, `**Q1.**` questions,
   `**Answer:** **②** — accept: \`2\`, \`②\``. Questions are numbered 1..n per
   session in file order, matching how students number their answers.
+  For a printed answer sheet, give each blank its printed label (`**Q7.1.a.A.**`,
+  `**Q16.A0.**`): then the labels are the question ids. `(2 pts)` at the start of a
+  question sets its points (default 1). After `## <session>`, the lines
+  `Title: Final exam` and `Pages per student: 2` set the exam title and the pages of
+  one student's sheet. A course with a single session (e.g. `## final`) takes every PDF.
 - `student-list.md`: `<student id><TAB><name>` per line; IDs may be masked (`202####180`).
 
 Each session becomes one exam, `<course>-<session>`. A PDF is matched to its session by,

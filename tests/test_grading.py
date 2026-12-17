@@ -175,6 +175,12 @@ def test_number_word_fallback():
     assert grade_text(N("4 kB", "4096"), "4,096").auto_correct
 
 
+def test_word_key_with_leading_zero_is_text():
+    q = QuestionSpec(id="1", type="word", answers=["01"])
+    assert grade_text(q, "01").auto_correct
+    assert not grade_text(q, "1").auto_correct
+    assert grade_text(QuestionSpec(id="2", type="word", answers=["20000"]), "20,000").auto_correct
+
 def test_number_unparseable_and_multiple():
     assert grade_text(N("5"), "five-ish").flags == ["unparseable"]
     g = grade_text(N("5"), "5 or 6")
